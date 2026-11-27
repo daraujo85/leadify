@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""
+Motor de envio controlado de Directs no Instagram via browser-harness (Chrome autenticado).
+Respeita limites estritos: máx 15 DMs/dia, intervalo de 180 a 300s entre disparos,
+atualiza Twenty CRM para CONTATO_FEITO ou DM_INDISPONIVEL.
+"""
+import argparse
+import json
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+# Adiciona o diretório atual ao path para importar sync_schools_crm
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from scripts.sync_schools_crm import api, PROJECT_ID
+
+MAX_DAILY_SENDS = 15
+MIN_DELAY_SECONDS = 180
+MAX_DELAY_SECONDS = 300
+
+# Horário comercial: evita atividade em horário suspeito (flag --fora-de-hora fura).
+HORA_INICIO, HORA_FIM = 8, 23
+
+# Estado persistente do disparo. Vive fora do CRM de propósito: se o CRM falhar,
+# o teto diário ainda é respeitado.
+STATE_FILE = Path(__file__).resolve().parent.parent / ".send-state.json"
+
+# Estado de execução AO VIVO consumido pelo painel "Iniciar contato" do
+# dashboard (mesmo padrão de email_direct_sender.py / whatsapp_direct_sender.py).
+ESTADO_EXEC = Path(__file__).resolve().parent.parent / ".fila-contato-execucao.json"
+
+
+def escrever_estado_exec(**campos):
+    atual = {}
+    try:
+        if ESTADO_EXEC.exists():
+            atual = json.loads(ESTADO_EXEC.read_text())
+    except Exception:
+        atual = {}
+    atual.update(campos)
+    atual["canal"] = "instagram"
+    atual["atualizado_em"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    tmp = ESTADO_EXEC.with_suffix(".tmp")
+    tmp.write_text(json.dumps(atual, ensure_ascii=False, indent=2))
+    tmp.replace(ESTADO_EXEC)
+
+COPY_TEMPLATE = """Olá, equipe {nome_escola}! Tudo bem?
+
+Sou o Diego Araújo, diretor da DevSync aqui em Teresópolis e fundador da Garagem do Código.
+
+Estamos abrindo parceria com escolas selecionadas da região para oferecer nossa trilha de Robótica, Front-End e Inteligência Artificial aos alunos — com custo zero para o colégio e 1 mês de turma piloto gratuita (incluindo acesso liberado ao nosso tutor inteligente EstudaJunto para reforço escolar).
+
+Publicamos um vídeo rápido de 45 segundos aqui no nosso perfil explicando como funciona a parceria.
+
+Se fizer sentido para a coordenação pedagógica, me chame direto no WhatsApp para tirar dúvidas e combinarmos o piloto:
+https://wa.me/552120419478"""
+
+def _hoje():
+    return time.strftime("%Y-%m-%d")
+
+
+def carregar_estado():
+    """Lê o estado de envio. Estado corrompido/ausente = começa do zero."""
+    if not STATE_FILE.exists():
+        return {"dia": _hoje(), "enviados": [], "historico": {}}
+    try:
+        st = json.loads(STATE_FILE.read_text())
+    except Exception:
+        return {"dia": _hoje(), "enviados": [], "historico": {}}
+    # virou o dia -> zera o contador diário, preserva o histórico
+    if st.get("dia") != _hoje():
+        st["dia"] = _hoje()
+        st["enviados"] = []
+    st.setdefault("enviados", [])
+    st.setdefault("historico", {})
+    return st
+
+
+def salvar_estado(st):
+    """Grava atômico (tmp + rename) para não corromper se o processo morrer."""
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2))
+    tmp.replace(STATE_FILE)
+
+
+def enviados_hoje(st):
+    return len(st.get("enviados", []))
+
+
+def pode_enviar(st, limite):
+    """Bloqueia por teto diário e por horário comercial."""
+    usados = enviados_hoje(st)
+    if usados >= MAX_DAILY_SENDS:
+        return False, f"teto diário atingido ({usados}/{MAX_DAILY_SENDS})"
+    if usados >= limite:
+        return False, f"limite desta rodada atingido ({limite})"
+    hora = time.localtime().tm_hour
+    if not (HORA_INICIO <= hora < HORA_FIM):
+        return False, f"fora do horário comercial ({HORA_INICIO}h–{HORA_FIM}h; hora atual {hora}h)"
+    return True, ""
+
+
+def registrar_envio(st, cid, nome, ig):
+    st["enviados"].append({
+        "id": cid, "nome": nome, "ig": ig,
+        "em": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    })
+    st["historico"][cid] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    salvar_estado(st)
+
+
+def get_pending_schools(limit=5, st=None):
+    # Busca escolas do projeto com instagramContato preenchido e sem contato_feito
+    # Nota: no Twenty CRM, statusProspeccao pode ser nulo ou string
+    filt = f'projetoId[eq]:"{PROJECT_ID}"'
+    res = api("GET", f"/companies?filter={filt}&limit=300")
+    companies = res.get("data", {}).get("companies", [])
+
+    # nunca reenviar para quem já foi contatado (mesmo que o CRM esteja dessincronizado)
+    ja_enviados = set((st or {}).get("historico", {}).keys())
+
+    pending = []
+    for c in companies:
+        ig = c.get("instagramContato")
+        status = c.get("statusProspeccao")
+        if c.get("id") in ja_enviados:
+            continue
+        if ig and (not status or status in ("PENDENTE", "NOVO", "APROVADO")):
+            pending.append(c)
+    return pending[:limit]
+
+
+_STATUS_ELEGIVEL = (None, "", "PENDENTE", "NOVO", "APROVADO")
+
+
+def ainda_elegivel(cid):
+    """
+    Reconsulta o CRM pra confirmar que o lead AINDA é elegível pra envio,
+    bem antes do momento real do disparo — não confia na lista carregada no
+    início da execução.
+
+    Bug achado 2026-11-27: a lista de pendentes é montada 1x no início de
+    uma rodada que pode durar mais de 1h (15 escolas, pausas de 3-5min
+    entre cada). Se o Diego marca um lead como FORA no dashboard enquanto a
+    rodada já está rodando, o envio acontecia mesmo assim — o código nunca
+    olhava o CRM de novo até a próxima rodada. Ex real: "Templo Umbandista
+    Escola de Vida" foi descartado manualmente e mesmo assim recebeu DM.
+    """
+    try:
+        atual = api("GET", f"/companies/{cid}")
+        dados = next(iter(atual.get("data", {}).values()), {}) or {}
+        return dados.get("statusProspeccao") in _STATUS_ELEGIVEL
+    except Exception:
+        # Falha de rede/CRM: não bloqueia a execução por uma falha transitória,
+        # mas também não é garantia — só o melhor esforço.
+        return True
+
+def format_copy(nome_escola):
+    # Limpa sufixos comuns para ficar natural
+    nome_limpo = nome_escola
+    for prefix in ("Colégio e Curso ", "Colégio ", "Escola ", "Centro Educacional Infantil ", "Centro Educacional "):
+        if nome_limpo.startswith(prefix):
+            nome_limpo = nome_limpo[len(prefix):]
+            break
+    return COPY_TEMPLATE.format(nome_escola=nome_limpo.strip())
+
+def run_harness_script(py_code):
+    import subprocess
+    p = subprocess.run(
+        ["browser-harness"],
+        input=py_code,
+        text=True,
+        capture_output=True
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"browser-harness error: {p.stderr.strip()}")
+    return p.stdout.strip()
+
+def send_direct_to_profile(instagram_handle, message_text, dry_run=False):
+    """
+    Fluxo determinístico com self-healing de seletor.
+
+    Caminho feliz: usa o seletor salvo em .selectors.json (ou o padrão hardcoded).
+    Se o seletor não casar, a IA é acionada UMA vez para nomear um seletor novo,
+    que é salvo — e todas as execuções seguintes voltam a ser determinísticas.
+    A IA nunca clica nem digita: só responde qual seletor CSS localiza o elemento.
+    """
+    from scripts.selector_healer import (
+        carregar_seletores, BLOCO_BROWSER, SELECTORS_FILE, TEXTO_ESPERADO)
+
+    seletores = carregar_seletores()
+    script = f'''
+import time, json, os
+
+handle = {json.dumps(instagram_handle)}
+text_to_send = {json.dumps(message_text)}
+dry_run = {dry_run!r}
+SELECTORS_PATH = {json.dumps(str(SELECTORS_FILE))}
+SEL = {json.dumps(seletores)}
+TEXTO_ESPERADO = {json.dumps({k: list(v) for k, v in TEXTO_ESPERADO.items()}, ensure_ascii=False)}
+
+{BLOCO_BROWSER}
+
+out = {{"success": False, "status": "INIT", "ia_chamada": False, "seletores_aprendidos": []}}
+
+def marca_aprendido(passo):
+    out["ia_chamada"] = True
+    if passo not in out["seletores_aprendidos"]:
+        out["seletores_aprendidos"].append(passo)
+
+try:
+    new_tab(f"https://www.instagram.com/{{handle}}/")
+    wait_for_load()
+    time.sleep(3)
+
+    # 1. perfil existe? (determinístico — sem IA)
+    not_found = js("""(() => {{
+        const h2 = document.querySelector('h2');
+        const t = h2 ? h2.innerText : '';
+        return t.includes('Esta página não está disponível') || t.includes("Sorry, this page isn't available");
+    }})()""")
+    if not_found:
+        out["status"] = "PERFIL_INEXISTENTE"
+        print(json.dumps(out)); close_tab(); exit(0)
+
+    # 2. seguir (opcional — ausência não é erro)
+    ok, sel, novo = _achar("botao_seguir", SEL, SELECTORS_PATH)
+    if ok:
+        _usar("botao_seguir", (ok, sel, novo))
+        SEL["botao_seguir"] = sel
+        if novo: marca_aprendido("botao_seguir")
+        time.sleep(2)
+    else:
+        # perfil privado/banido ou já seguindo: segue o fluxo
+        pass
+
+    # 3. botão de mensagem (obrigatório)
+    # O Instagram renderiza "Enviar mensagem" como <div> sem role/href/data-testid
+    # (classes CSS geradas randomicamente a cada deploy) — nenhum seletor CSS
+    # estável existe para ele, e o React dele ignora .click() sintético via JS
+    # (evento "untrusted"). O texto e a posição (dentro do <header> do perfil)
+    # SÃO estáveis, então: acha a posição por texto via JS, clica de verdade via
+    # CDP (Input.dispatchMouseEvent, evento "trusted" como um clique real).
+    coords_msg = js("""(() => {{
+        const header = document.querySelector('header');
+        if (!header) return null;
+        const alvos = ['enviar mensagem', 'message'];
+        const el = Array.from(header.querySelectorAll('*')).find(e => {{
+            const t = (e.innerText || '').trim().toLowerCase();
+            return alvos.includes(t);
+        }});
+        if (!el) return null;
+        const rect = el.getBoundingClientRect();
+        return {{x: rect.x + rect.width / 2, y: rect.y + rect.height / 2}};
+    }})()""")
+    if not coords_msg:
+        out["status"] = "DM_INDISPONIVEL"
+        print(json.dumps(out)); close_tab(); exit(0)
+    cdp("Input.dispatchMouseEvent", type="mousePressed",
+        x=coords_msg["x"], y=coords_msg["y"], button="left", clickCount=1)
+    cdp("Input.dispatchMouseEvent", type="mouseReleased",
+        x=coords_msg["x"], y=coords_msg["y"], button="left", clickCount=1)
+    time.sleep(5)  # dá tempo da conversa carregar antes de checar o composer
+
+    # 4. modal de notificações (opcional)
+    ok, sel, novo = _achar("botao_agora_nao", SEL, SELECTORS_PATH)
+    if ok:
+        _usar("botao_agora_nao", (ok, sel, novo))
+        SEL["botao_agora_nao"] = sel
+        if novo: marca_aprendido("botao_agora_nao")
+        time.sleep(1)
+
+    # 5. composer (obrigatório)
+    ok, sel, novo = _achar("composer", SEL, SELECTORS_PATH)
+    if not ok or not _usar("composer", (ok, sel, novo)):
+        out["status"] = "COMPOSER_NAO_ENCONTRADO"
+        print(json.dumps(out)); close_tab(); exit(0)
+    SEL["composer"] = sel
+    if novo: marca_aprendido("composer")
+
+    if dry_run:
+        out["success"] = True
+        out["status"] = "DRY_RUN_OK"
+        print(json.dumps(out)); close_tab(); exit(0)
+
+    # 6. digita e envia (sempre determinístico, nunca IA)
+    cdp("Input.insertText", text=text_to_send)
+    time.sleep(1)
+    cdp("Input.dispatchKeyEvent", type="rawKeyDown", key="Enter", code="Enter", windowsVirtualKeyCode=13)
+    cdp("Input.dispatchKeyEvent", type="keyUp", key="Enter", code="Enter", windowsVirtualKeyCode=13)
+    time.sleep(2)
+
+    out["success"] = True
+    out["status"] = "ENVIADO"
+    print(json.dumps(out))
+
+except Exception as e:
+    out["status"] = f"ERRO: {{str(e)}}"
+    print(json.dumps(out))
+finally:
+    try: close_tab()
+    except Exception: pass
+'''
+    res_str = run_harness_script(script)
+    try:
+        # Pega a última linha JSON
+        lines = [l.strip() for l in res_str.split("\n") if l.strip().startswith("{")]
+        return json.loads(lines[-1]) if lines else {"success": False, "status": res_str}
+    except Exception as e:
+        return {"success": False, "status": f"PARSE_ERROR: {res_str}"}
+
+def main():
+    parser = argparse.ArgumentParser(description="Envio controlado de Directs no Instagram")
+    parser.add_argument("--limit", type=int, default=1, help="Quantidade máxima de DMs para enviar nesta rodada")
+    parser.add_argument("--dry-run", action="store_true", help="Simula sem enviar a mensagem final")
+    parser.add_argument("--fora-de-hora", action="store_true", help="Permite rodar fora da janela de envio (9h-23h)")
+    args = parser.parse_args()
+
+    print(f"=== Disparador de Directs Instagram (@devsyncoficial) ===")
+    print(f"Modo: {'DRY-RUN (Simulação)' if args.dry_run else 'PRODUÇÃO (Envio Real)'}")
+
+    st = carregar_estado()
+    if not args.dry_run:
+        ok, motivo = pode_enviar(st, args.limit)
+        if not ok and not args.fora_de_hora:
+            print(f"🛑 Bloqueado: {motivo}")
+            print(f"   Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
+            escrever_estado_exec(rodando=False, fase="bloqueado", erro=motivo,
+                                 etapa=None, lead=None, indice=0, total=0)
+            return
+        if motivo.startswith("fora do horário") and args.fora_de_hora:
+            print(f"⚠️  {motivo} — prosseguindo por --fora-de-hora")
+
+    print(f"Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
+
+    schools = get_pending_schools(limit=args.limit, st=st)
+    if not schools:
+        print("Nenhuma escola pendente encontrada no CRM.")
+        escrever_estado_exec(rodando=False, fase="concluido", etapa=None, lead=None,
+                             indice=0, total=0, ultimo=None)
+        return
+
+    print(f"Encontradas {len(schools)} escolas para contato.")
+    escrever_estado_exec(rodando=True, fase="processando", indice=0, total=len(schools),
+                         lead=None, etapa="preparando envios", ultimo=None)
+
+    ultimo_resultado = None
+    for idx, school in enumerate(schools):
+        # re-checa o teto a cada iteração (a rodada pode ser longa)
+        if not args.dry_run:
+            ok, motivo = pode_enviar(st, args.limit)
+            if not ok and not (args.fora_de_hora and motivo.startswith("fora do horário")):
+                print(f"\n🛑 Parando: {motivo}")
+                escrever_estado_exec(rodando=False, fase="interrompido", erro=motivo,
+                                     indice=idx, total=len(schools))
+                break
+
+        nome = school["name"]
+        ig = school["instagramContato"]
+        cid = school["id"]
+
+        if not args.dry_run and not ainda_elegivel(cid):
+            print(f"\n[{idx+1}/{len(schools)}] Pulando: {nome} (@{ig}) — status mudou no CRM durante a rodada (ex: marcado FORA).")
+            ultimo_resultado = {"nome": nome, "ig": ig, "veredito": "PULADO_STATUS_MUDOU", "via": "instagram"}
+            continue
+
+        print(f"\n[{idx+1}/{len(schools)}] Processando: {nome} (@{ig})...")
+        escrever_estado_exec(rodando=True, fase="processando", indice=idx + 1, total=len(schools),
+                             lead={"nome": nome, "ig": ig}, etapa="abrindo perfil no Instagram",
+                             ultimo=ultimo_resultado)
+        msg = format_copy(nome)
+
+        res = send_direct_to_profile(ig, msg, dry_run=args.dry_run)
+        print(f"  Resultado: {res.get('status')}")
+
+        agora = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+
+        if res.get("success"):
+            new_status = "CONTATO_FEITO" if not args.dry_run else "DRY_RUN_OK"
+            if not args.dry_run:
+                # registra ANTES do CRM: se o CRM falhar, o teto continua valendo
+                registrar_envio(st, cid, nome, ig)
+                # Atualiza Twenty CRM
+                api("PATCH", f"/companies/{cid}", {
+                    "statusProspeccao": new_status,
+                    "lastContactAt": agora,
+                    "observacoes": f"Direct enviado via Instagram (@{ig}) em {time.strftime('%d/%m/%Y %H:%M')}"
+                })
+                print(f"  ✅ Twenty CRM atualizado: status={new_status}")
+                print(f"  📊 Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
+            else:
+                print(f"  [DRY-RUN] Manteria status PENDENTE no CRM.")
+            ultimo_resultado = {"nome": nome, "ig": ig, "veredito": "ENVIADO", "via": "instagram"}
+        else:
+            if res.get("status") in ("DM_INDISPONIVEL", "PERFIL_INEXISTENTE"):
+                if not args.dry_run:
+                    api("PATCH", f"/companies/{cid}", {
+                        "statusProspeccao": res["status"]
+                    })
+                print(f"  ⚠️ Marcado como {res['status']} no CRM.")
+            ultimo_resultado = {"nome": nome, "ig": ig, "veredito": res.get("status") or "FALHOU", "via": "instagram"}
+
+        # Delay humano entre envios se houver mais de um e não for dry-run
+        if idx < len(schools) - 1 and not args.dry_run:
+            delay = random.randint(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS)
+            print(f"  ⏳ Pausa de segurança de {delay}s antes da próxima escola...")
+            escrever_estado_exec(rodando=True, fase="processando", indice=idx + 1, total=len(schools),
+                                 lead={"nome": nome, "ig": ig},
+                                 etapa=f"pausa de segurança de {delay}s", ultimo=ultimo_resultado)
+            time.sleep(delay)
+
+    print(f"\nProcessamento concluído. Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
+    if enviados_hoje(st) >= MAX_DAILY_SENDS:
+        print("🛑 Teto diário atingido — novas execuções hoje serão bloqueadas.")
+    escrever_estado_exec(rodando=False, fase="concluido", etapa=None, lead=None,
+                         ultimo=ultimo_resultado)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,46 @@
+# ── Estado em runtime / dados reais de leads (telefones, e-mails, histórico
+# de conversas) — NUNCA sobe pro repositório, mesmo privado. ─────────────────
+.fila-contato-estado.json
+.fila-contato-execucao.json
+.fila-contato-*.log
+.funil-interacoes.json
+.funil-execucao.json
+.send-state.json
+.whatsapp-send-state.json
+.email-send-state.json
+.ig-inbox-estado.json
+.validacao-estado.json
+.validacao-progresso.json
+.selectors.json
+.cache-perfis.json
+.cache-geocoding.json
+.vocabulario.json
+
+# Dados geográficos de terceiros (geojson grande, baixado, não é código)
+.rj-municipios.json
+
+# Credenciais — nunca devem existir dentro do repo; a leitura real é
+# sempre de ~/.claude/secrets/*.env, fora desta pasta.
+*.env
+.env.*
+secrets/
+.leadify-segredo
+
+# Python
+__pycache__/
+*.pyc
+.cache/
+
+# Ferramentas de assistente / automação locais — específicas da máquina do
+# dono, não fazem parte do projeto distribuível.
+.jev/
+.claude/
+.sessionflow/
+scripts/.jev/
+
+# Rascunhos de trabalho (contratos de API em texto, usados só durante o
+# desenvolvimento) — não fazem parte do código distribuível.
+scripts/.bloco-*.txt
+
+# Sistema
+.DS_Store

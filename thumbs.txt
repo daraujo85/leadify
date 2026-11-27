@@ -1,0 +1,7 @@
+logica-em-acao https://s3.boletoazap.dev.br/garagem-academy/cover/courses/logica-em-acao.webp
+git-github-na-pratica https://s3.boletoazap.dev.br/garagem-academy/cover/courses/git-github-na-pratica.webp
+ia-na-pratica-produtividade https://s3.boletoazap.dev.br/garagem-academy/cover/courses/ia-na-pratica-produtividade.webp
+agentes-codigo-terminal https://s3.boletoazap.dev.br/garagem-academy/cover/courses/agentes-codigo-terminal.webp
+engenharia-software-era-dos-agentes /thumbs/engenharia-agentes-v3.png
+docker-eficiente https://s3.boletoazap.dev.br/garagem-academy/cover/courses/docker-eficiente.webp
+ia-sem-hype https://s3.boletoazap.dev.br/garagem-academy/cover/courses/ia-sem-hype.png

@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Garagem do Código para Escolas</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Nunito:wght@400;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  @page { size: 1280px 720px; margin: 0; }
+  :root {
+    --bg: #15130f; --panel: #1f1c17; --line: #2e2a23; --fg: #f1ede4; --muted: #a39d90;
+    --green: #5fae2e; --green-hi: #7dd13f; --yellow: #ecf3a5; --red: #c42c1a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: var(--bg); color: var(--fg); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body { font-family: "Nunito", system-ui, sans-serif; }
+  .slide {
+    width: 1280px; height: 720px; position: relative; overflow: hidden; page-break-after: always;
+    padding: 64px 80px;
+    background:
+      radial-gradient(600px 400px at 92% 8%, rgba(95,174,46,.16), transparent 70%),
+      linear-gradient(var(--line) 1px, transparent 1px) 0 0 / 40px 40px,
+      linear-gradient(90deg, var(--line) 1px, transparent 1px) 0 0 / 40px 40px,
+      var(--bg);
+    background-blend-mode: normal;
+  }
+  .slide::after { /* apaga a grade por baixo do conteúdo, deixa só textura */
+    content: ""; position: absolute; inset: 0; background: rgba(21,19,15,.82); z-index: 0;
+  }
+  .slide > * { position: relative; z-index: 1; }
+  h1, h2, h3 { font-family: "Space Grotesk", sans-serif; letter-spacing: -.02em; text-wrap: balance; }
+  h1 { font-size: 64px; line-height: 1.04; }
+  h2 { font-size: 44px; line-height: 1.1; margin-bottom: 28px; }
+  h3 { font-size: 22px; margin-bottom: 8px; }
+  .hl { color: var(--green-hi); }
+  .tag {
+    display: inline-block; font-family: "JetBrains Mono", monospace; font-size: 15px; color: var(--green-hi);
+    border: 1px solid rgba(125,209,63,.35); background: rgba(95,174,46,.08);
+    padding: 7px 16px; border-radius: 999px; margin-bottom: 26px;
+  }
+  p, li { font-size: 21px; line-height: 1.5; color: var(--muted); }
+  p strong, li strong { color: var(--fg); font-weight: 700; }
+  .foot {
+    position: absolute; left: 80px; right: 80px; bottom: 30px; display: flex; justify-content: space-between;
+    font-family: "JetBrains Mono", monospace; font-size: 13px; color: #6f695d; z-index: 1;
+  }
+  .dots { display: inline-flex; gap: 7px; vertical-align: middle; margin-right: 10px; }
+  .dots i { width: 11px; height: 11px; border-radius: 50%; display: block; }
+  .dots i:nth-child(1) { background: var(--red); } .dots i:nth-child(2) { background: var(--yellow); } .dots i:nth-child(3) { background: var(--green); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 26px 28px; }
+  .card p { font-size: 18px; }
+  .num { font-family: "JetBrains Mono", monospace; color: var(--green-hi); font-size: 15px; margin-bottom: 10px; display: block; }
+  .logo-white { width: 74px; }
+  .term { background: #0f0e0b; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+  .term .bar { padding: 14px 18px; border-bottom: 1px solid var(--line); font-family: "JetBrains Mono", monospace; font-size: 14px; color: var(--muted); }
+  .term pre { padding: 22px 24px; font-family: "JetBrains Mono", monospace; font-size: 17px; line-height: 1.7; color: #d9d4c8; white-space: pre-wrap; }
+  .c { color: #6f695d; } .k { color: #c792ea; } .f { color: #82aaff; } .s { color: var(--yellow); } .g { color: var(--green-hi); }
+  .seg { display: grid; grid-template-columns: 220px 1fr; gap: 0; border-top: 1px solid var(--line); }
+  .seg > div { padding: 18px 0; border-bottom: 1px solid var(--line); }
+  .seg .who { font-family: "Space Grotesk", sans-serif; font-weight: 700; font-size: 21px; color: var(--fg); }
+  .seg .who small { display: block; font-family: "JetBrains Mono", monospace; font-weight: 400; font-size: 13px; color: var(--green-hi); margin-top: 4px; }
+  .seg p { font-size: 19px; }
+  .courses { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .course { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  .course img { width: 100%; height: 118px; object-fit: cover; display: block; }
+  .course div { padding: 12px 16px 14px; }
+  .course b { font-family: "Space Grotesk", sans-serif; font-size: 17px; display: block; line-height: 1.25; color: var(--fg); }
+  .course span { font-family: "JetBrains Mono", monospace; font-size: 12px; color: var(--green-hi); }
+  .steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; counter-reset: s; }
+  .step { border-left: 3px solid var(--green); padding: 6px 0 6px 20px; }
+  .step h3 { font-size: 20px; }
+  .step p { font-size: 17px; }
+  .big-cta { font-family: "Space Grotesk", sans-serif; font-size: 30px; color: var(--fg); }
+  .contact { font-family: "JetBrains Mono", monospace; font-size: 22px; color: var(--green-hi); line-height: 1.9; }
+  ul.check { list-style: none; display: grid; gap: 14px; }
+  ul.check li { padding-left: 34px; position: relative; font-size: 20px; }
+  ul.check li::before { content: ""; position: absolute; left: 0; top: 8px; width: 18px; height: 18px; border-radius: 5px; background: rgba(95,174,46,.18); border: 2px solid var(--green); }
+  ul.check li::after { content: ""; position: absolute; left: 6px; top: 11px; width: 6px; height: 10px; border: solid var(--green-hi); border-width: 0 2.5px 2.5px 0; transform: rotate(45deg); }
+</style>
+</head>
+<body>
+
+<!-- 1. Capa -->
+<section class="slide">
+  <div style="display:flex; align-items:center; gap:18px; margin-bottom:70px">
+    <img class="logo-white" src="logo-icon-white.png" alt="">
+    <div style="font-family:'JetBrains Mono',monospace; font-size:15px; color:var(--green-hi); letter-spacing:.18em">GARAGEM DO CÓDIGO<br><span style="color:var(--fg); letter-spacing:0; font-family:'Space Grotesk'; font-size:22px; font-weight:700">para Escolas</span></div>
+  </div>
+  <div style="display:grid; grid-template-columns: 1.25fr .75fr; gap:40px; align-items:center">
+    <div>
+      <span class="tag">// extensão do currículo</span>
+      <h1>Programação, <span class="hl">Robótica</span> e <span class="hl">IA</span> na sua escola, sem contratar especialista.</h1>
+      <p style="margin-top:28px; max-width:620px">Trilha prática do Fundamental ao Médio: robótica física com Arduino, criação visual de aplicações web e IA aplicada ao mercado real. A escola oferece o diferencial; a Garagem entra com a tecnologia.</p>
+    </div>
+    <img src="byte-celebrating.svg" alt="" style="width:340px; justify-self:end">
+  </div>
+  <div class="foot"><span><span class="dots"><i></i><i></i><i></i></span>garagemdocodigo.com.br</span><span>Apresentação institucional · 2026</span></div>
+</section>
+
+<!-- 2. Por que agora -->
+<section class="slide">
+  <span class="tag">// por que agora</span>
+  <h2>Seus alunos já usam IA em casa.<br><span class="hl">A pergunta é quem ensina a usar direito.</span></h2>
+  <div class="grid3" style="margin-top:20px">
+    <div class="card"><span class="num">01</span><h3>Uso sem orientação</h3><p>Ferramentas de IA já fazem parte da rotina dos estudantes, quase sempre para "pegar a resposta pronta", sem entender o que está por trás.</p></div>
+    <div class="card"><span class="num">02</span><h3>Pergunta na matrícula</h3><p>Famílias perguntam o que a escola oferece em tecnologia. Ter uma resposta concreta, com trilha e certificado, vira diferencial.</p></div>
+    <div class="card"><span class="num">03</span><h3>Falta de especialista</h3><p>Programação e IA pedem um tipo de professor que poucas escolas têm no quadro, e montar conteúdo do zero leva meses.</p></div>
+  </div>
+  <div class="foot"><span><span class="dots"><i></i><i></i><i></i></span>Garagem do Código</span><span>02</span></div>
+</section>
+
+<!-- 3. Como funciona -->
+<section class="slide">
+  <span class="tag">// o modelo</span>
+  <h2>Uma divisão simples de papéis</h2>
+  <div class="grid2" style="margin-top:10px">
+    <div class="card" style="padding:34px">
+      <h3 style="font-size:26px">A escola entra com</h3>
+      <ul class="check" style="margin-top:20px">
+        <li><strong>Horário na grade</strong> ou no contraturno/integral</li>
+        <li><strong>Acompanhamento pedagógico</strong>: o professor vira mentor da turma</li>
+        <li><strong>A turma</strong> e o espaço (laboratório ou celular/notebook)</li>
+      </ul>
+    </div>
+    <div class="card" style="padding:34px; border-color: rgba(95,174,46,.45)">
+      <h3 style="font-size:26px" class="hl">A Garagem entra com</h3>
+      <ul class="check" style="margin-top:20px">
+        <li><strong>Robótica física</strong>: Arduino e eletrônica tátil para iniciantes</li>
+        <li><strong>Criação web visual</strong>: sites, lojas e aplicações reais</li>
+        <li><strong>IA aplicada ao produto</strong>: preparação para o mercado global</li>
+        <li><strong>Plataforma gamificada</strong> e tutor EstudaJunto integrado</li>
+      </ul>
+    </div>
+  </div>
+  <div class="foot"><span><span class="dots"><i></i><i></i><i></i></span>Garagem do Código</span><span>03</span></div>
+</section>
+
+<!-- 4. Por segmento -->
+<section class="slide">
+  <span class="tag">// por segmento</span>
+  <h2>Do primeiro comando ao primeiro projeto</h2>
+  <div class="seg">
+    <div class="who">Infantil e 1º ano<small>pensamento computacional</small></div>
+    <div><p>Sequências, padrões e pequenos desafios em grupo, com atividades lúdicas e muitas <strong>sem tela</strong>, conduzidas pelo professor com o nosso suporte pedagógico.</p></div>
+    <div class="who">Fundamental I<small>robótica + lógica gamer</small></div>
+    <div><p>Robótica tátil com <strong>Arduino e LEDs</strong> para ver a física acontecer + missões gamificadas estilo Duolingo com o robô <strong>Byte</strong> aprendendo sequência e repetição.</p></div>
+    <div class="who">Fundamental II<small>criação web + IA prática</small></div>
+    <div><p>Front-end visual e criação de páginas reais (lojas virtuais, portais), introdução a código escrito e uso de IA para acelerar o aprendizado sem pular o raciocínio.</p></div>
+    <div class="who">Ensino Médio<small>mercado internacional</small></div>
+    <div><p>IA no desenvolvimento e no produto, Git/GitHub, projetos de portfólio real e preparação para <strong>vagas globais (Brasil, EUA e Europa)</strong>, muito além de linguagens defasadas.</p></div>
+  </div>
+  <div class="foot"><span><span class="dots"><i></i><i></i><i></i></span>Garagem do Código</span><span>04</span></div>
+</section>
+
+<!-- 5. Lógica em Ação -->
+<section class="slide">
+  <div style="display:grid; grid-template-columns: 1fr 1fr; gap:48px; align-items:center; height:100%">
+    <div>
+      <span class="tag">// em destaque · fundamental</span>
+      <h2 style="margin-bottom:22px">Lógica em Ação</h2>
+      <p style="margin-bottom:22px">Cada conceito nasce de um problema que o Byte não consegue resolver com o que o aluno já sabe. A palavra técnica só aparece <strong>depois</strong> que ele já usou a ideia.</p>
+      <div class="term">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span>lição · ~5 min</div>
+        <pre><span class="c">// ciclo de 4 tempos em toda lição</span>
+<span class="g">1</span> <span class="k">ver</span>         <span class="c">→ Byte demonstra</span>
+<span class="g">2</span> <span class="k">reconhecer</span>  <span class="c">→ escolher, comparar</span>
+<span class="g">3</span> <span class="k">montar</span>      <span class="c">→ completar, ordenar</span>
+<span class="g">4</span> <span class="k">criar</span>       <span class="c">→ missão livre com blocos</span></pre>
+      </div>
+    </div>
+    <div style="display:grid; gap:18px">
+      <img src="t-logica-em-acao.jpg" alt="" style="width:100%; border-radius:16px; border:1px solid var(--line)">
+      <div class="grid2" style="gap:14px">
+        <div class="card" style="padding:18px 20px"><h3 style="font-size:18px">Erro é conteúdo</h3><p style="font-size:16px">Lições de achar o bug e prever a saída antes de escrever.</p></div>
+        <div class="card" style="padding:18px 20px"><h3 style="font-size:18px">Gratuito para começar</h3><p style="font-size:16px">Disponível hoje na plataforma, sem cadastro pago.</p></div>
+      </div>
+    </div>
+  </div>
+  <div class="foot"><span><span class="dots"><i></i><i></i><i></i></span>Garagem do Código</span><span>05</span></div>
+</section>
+
+<!-- 6. Catálogo -->
+<section class="slide">
+  <span class="tag">// já no ar</span>
+  <h2 style="margin-bottom:24px">Cursos publicados na plataforma</h2>
+  <div class="courses">
+    <div class="course"><img src="t-logica-em-acao.jpg" alt=""><div><b>Lógica em Ação</b><span>missões gamificadas</span></div></div>
+    <div class="course"><img src="t-ia-na-pratica-produtividade.jpg" alt=""><div><b>IA na Prática: Ganhos de Produtividade</b><span>6,6 h</span></div></div>
+    <div class="course"><img src="t-ia-sem-hype.jpg" alt=""><div><b>IA sem Hype</b><span>quando a IA resolve de verdade</span></div></div>
+    <div class="course"><img src="t-git-github-na-pratica.jpg" alt=""><div><b>Git na Prática: do Primeiro Commit ao Pull Request</b><span>6,4 h</span></div></div>
+    <div class="course"><img src="t-docker-eficiente.jpg" alt=""><div><b>Docker Eficiente</b><span>1 h</span></div></div>
+    <div class="course"><img src="t-agentes-codigo-terminal.jpg" alt=""><div><b>Agentes de Código no Terminal</b><span>16,5 h · avançado</span></div></div>
+  </div>
+  <div class="foot"><span><span class="dots"><i></i><i></i><i></i></span>garagemdocodigo.com.br/cursos</span><span>06</span></div>
+</section>
+
+<!-- 7. Piloto -->
+<section class="slide">
+  <span class="tag">// como começar</span>
+  <h2>Turma piloto de 1 mês, <span class="hl">sem custo</span> + Bônus EstudaJunto</h2>
+  <p style="max-width:860px; margin-bottom:44px">Antes de qualquer decisão, a escola testa na prática com uma turma real. E ao iniciar a parceria, <strong>todos os alunos do colégio ganham 1 mês gratuito do EstudaJunto</strong> — tutor com IA para reforço em todas as matérias.</p>
+  <div class="steps">
+    <div class="step"><span class="num">PASSO 1</span><h3>Conversa de 15 min</h3><p>Alinhamento no WhatsApp ou ligação rápida com a coordenação.</p></div>
+    <div class="step"><span class="num">PASSO 2</span><h3>Trilha sob medida</h3><p>Definimos se o foco é robótica, web ou IA para a faixa etária.</p></div>
+    <div class="step"><span class="num">PASSO 3</span><h3>1 mês de piloto</h3><p>Alunos na plataforma, professor como mentor, sem custo para a escola.</p></div>
+    <div class="step"><span class="num">PASSO 4</span><h3>Bônus EstudaJunto</h3><p>Alunos com reforço de IA em matemática, história e ciências.</p></div>
+  </div>
+  <div class="foot"><span><span class="dots"><i></i><i></i><i></i></span>Garagem do Código</span><span>07</span></div>
+</section>
+
+<!-- 8. Contato -->
+<section class="slide">
+  <div style="display:grid; grid-template-columns: 1.2fr .8fr; gap:40px; align-items:center; height:100%">
+    <div>
+      <span class="tag">// próximo passo</span>
+      <h1 style="font-size:54px; margin-bottom:26px">Vamos conversar no <span class="hl">WhatsApp</span>?</h1>
+      <p class="big-cta" style="margin-bottom:30px">Tire suas dúvidas diretamente com o fundador e ative o piloto gratuito da sua escola.</p>
+      <div class="contact" style="font-size:20px; line-height:2">
+        Diego Araújo · Fundador (25+ anos em software e docência)<br>
+        WhatsApp: <strong>+55 (21) 2041-9478</strong><br>
+        <span style="color:var(--yellow)">wa.me/552120419478</span><br>
+        diegoaraujo@devsync.com.br · garagemdocodigo.com.br
+      </div>
+    </div>
+    <div style="text-align:center">
+      <img src="logo-icon-white.png" alt="Garagem do Código" style="width:280px">
+    </div>
+  </div>
+  <div class="foot"><span><span class="dots"><i></i><i></i><i></i></span>Garagem do Código</span><span>08</span></div>
+</section>
+
+</body>
+</html>
