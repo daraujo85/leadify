@@ -291,6 +291,30 @@ def parar_varredura(chave):
     return True, None
 
 
+
+# País conhecido pras cidades fora do Brasil que o projeto já minerou —
+# sem isso o Nominatim desambigua mal nomes repetidos mundo afora (ex:
+# "Santiago" sozinho resolve pra Santiago/Costa Rica, não Chile; bug
+# encontrado 2026-11-30 ao expandir a prospecção pra LatAm hispana +
+# Portugal/Espanha). Cidade fora deste mapa busca sem país (comportamento
+# antigo, cobre o Brasil que é a maioria dos leads).
+_PAIS_CIDADE = {
+    "buenos aires": "Argentina",
+    "santiago": "Chile",
+    "bogota": "Colombia", "bogotá": "Colombia",
+    "montevideo": "Uruguay", "montevidéu": "Uruguay",
+    "lima": "Peru",
+    "la paz": "Bolivia",
+    "quito": "Ecuador",
+    "caracas": "Venezuela",
+    "asuncion": "Paraguay", "assunção": "Paraguay",
+    "madrid": "España", "barcelona": "España", "sevilla": "España",
+    "bilbao": "España", "malaga": "España", "málaga": "España",
+    "zaragoza": "España", "valencia": "España",
+    "lisboa": "Portugal", "porto": "Portugal",
+    "cordoba": "Argentina", "córdoba": "Argentina",
+}
+
 def _geocodificar_cidades(cidades):
     """
     Resolve lat/lng de qualquer cidade sob demanda via Nominatim (OpenStreetMap,
@@ -310,7 +334,13 @@ def _geocodificar_cidades(cidades):
         try:
             import urllib.request as _ur
             import urllib.parse as _up
-            q = _up.urlencode({"q": f"{cidade}, Brasil", "format": "json", "limit": 1})
+            # default Brasil (maioria dos leads) pras cidades fora do mapa
+            # acima — sem NENHUM sufixo de país, nomes de cidade podem bater
+            # coisa errada no Nominatim (ex: "Brasília" sozinho resolve pro
+            # país "Brasil" inteiro, não a cidade; bug visto 2026-11-30).
+            pais = _PAIS_CIDADE.get(chave, "Brasil")
+            termo = f"{cidade}, {pais}"
+            q = _up.urlencode({"q": termo, "format": "json", "limit": 1})
             req = _ur.Request(
                 f"https://nominatim.openstreetmap.org/search?{q}",
                 headers={"User-Agent": "leadify-dashboard/1.0 (uso interno)"},
@@ -467,7 +497,38 @@ def status_funil():
         "ultima": ultima,
         "execucao": carregar(FUNIL_EXEC, {}),
         "modulo_disponivel": (AQUI / "scripts" / "respostas_funil.py").exists(),
+        "aprovacoes": _aprovacoes_pendentes(),
     }
+
+
+def _aprovacoes_pendentes():
+    """Respostas sugeridas pelo agente BANT aguardando aprovação do Diego.
+
+    No shadow mode NADA sai pra escola sem passar por aqui: o Diego vê o
+    texto integral de cada resposta sugerida e aprova por item (nunca em
+    lote).
+    """
+    try:
+        sys.path.insert(0, str(AQUI / "scripts"))
+        from funil_interacoes import escalonamentos_pendentes
+    except Exception:
+        return []
+    try:
+        pendentes = escalonamentos_pendentes()
+    except Exception:
+        return []
+    # Nome da escola vem do CRM (o estado local só tem o company_id).
+    nomes = {}
+    try:
+        from sync_schools_crm import api, PROJECT_ID
+        res = api("GET", f'/companies?filter=projetoId[eq]:"{PROJECT_ID}"&limit=300')
+        for c in res.get("data", {}).get("companies", []):
+            nomes[c.get("id")] = c.get("name") or ""
+    except Exception:
+        pass
+    for p in pendentes:
+        p["nome_escola"] = nomes.get(p.get("company_id")) or p.get("company_id")
+    return pendentes
 
 
 def iniciar_leitura_funil(dry_run: bool = False):
@@ -1150,6 +1211,30 @@ function funilHtml() {
   const aviso = f.modulo_disponivel === false
     ? `<div class="funil-status erro">${ic("help")} módulo do funil ainda não instalado</div>` : "";
 
+  // Fila de aprovação: no shadow mode o agente BANT NADA envia sozinho —
+  // cada resposta sugerida aparece aqui, com o texto integral, e só sai
+  // depois da aprovação individual do Diego.
+  const aprov = f.aprovacoes || [];
+  const aprovHtml = aprov.length ? `
+    <div class="funil-aprov">
+      <div class="funil-status">${ic("help")} ${aprov.length} resposta(s) sugerida(s) aguardando sua aprovação — nada foi enviado</div>
+      ${aprov.map((a, i) => `
+        <div class="aprov-item" data-cid="${esc(a.company_id || "")}">
+          <div class="aprov-topo">
+            <b>${esc(a.nome_escola || a.company_id || "")}</b>
+            <span class="h">${esc(a.contexto?.canal || "")} · ${esc(a.em || "")}</span>
+          </div>
+          <div class="aprov-motivo">${esc(a.motivo || "")}</div>
+          <pre class="aprov-texto">${esc(a.resposta_sugerida || "(sem resposta sugerida)")}</pre>
+          ${a.bant ? `<div class="aprov-bant">BANT — autoridade: ${esc(a.bant.authority || "?")} · necessidade: ${esc(a.bant.need || "?")} · orçamento: ${esc(a.bant.budget || "?")} · prazo: ${esc(a.bant.timeline || "?")}</div>` : ""}
+          <div class="aprov-acoes">
+            <button class="btn" data-aprovar="${esc(a.company_id || "")}">${ic("check")} Aprovar e enviar</button>
+            <button class="btn" data-editar="${esc(a.company_id || "")}">${ic("edit")} Editar e enviar</button>
+            <button class="btn" data-recusar="${esc(a.company_id || "")}">${ic("x")} Descartar</button>
+          </div>
+        </div>`).join("")}
+    </div>` : "";
+
   return `
     <div class="funil-box">
       <div class="funil-topo">
@@ -1161,6 +1246,7 @@ function funilHtml() {
       <div class="funil-chips">${chips}</div>
       ${statusEx}
       ${ultTxt}
+      ${aprovHtml}
       ${aviso}
     </div>
   `;
@@ -1451,6 +1537,39 @@ function render() {
       if (!j.ok && j.erro) alert(j.erro);
     } finally { await carregar(); render(); }
   });
+
+  // ── aprovação das respostas sugeridas pelo agente BANT ──────────────────
+  // Shadow mode: nada saiu sozinho. Aprovar é por item.
+  $$("button[data-aprovar]").forEach(b => b.addEventListener("click", async () => {
+    b.disabled = true;
+    const r = await fetch("/api/funil/aprovar", { method: "POST",
+      headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({ company_id: b.dataset.aprovar, texto_final: null }) });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok && j.erro) alert(j.erro);
+    await carregar(); render();
+  }));
+  $$("button[data-editar]").forEach(b => b.addEventListener("click", async () => {
+    const item = b.closest(".aprov-item");
+    const texto = prompt("Texto a enviar (deixe vazio para usar o sugerido):",
+      item?.querySelector(".aprov-texto")?.textContent || "");
+    if (texto === null) return;
+    b.disabled = true;
+    const r = await fetch("/api/funil/aprovar", { method: "POST",
+      headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({ company_id: b.dataset.editar, texto_final: texto }) });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok && j.erro) alert(j.erro);
+    await carregar(); render();
+  }));
+  $$("button[data-recusar]").forEach(b => b.addEventListener("click", async () => {
+    if (!confirm("Descartar essa resposta sugerida? Nada será enviado.")) return;
+    b.disabled = true;
+    await fetch("/api/funil/aprovar", { method: "POST",
+      headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({ company_id: b.dataset.recusar, recusar: true }) });
+    await carregar(); render();
+  }));
 
   $$("button[data-decidir]").forEach(b => b.addEventListener("click", async () => {
     b.disabled = true;
@@ -1862,7 +1981,7 @@ HTML = """<!doctype html>
   .mapa-corpo > *{min-height:0}
 
   .mapa-osm-wrap{background:#0d0d0d;border:1px solid var(--line);border-radius:8px;
-                 aspect-ratio:1/1;overflow:hidden;position:relative}
+                 aspect-ratio:1/1;overflow:hidden;position:relative;z-index:1;width:stretch}
   .mapa-leaf-canvas{width:100%;height:100%;background:#0a0a0a}
 
   /* Inverte e escurece o tile OSM padrão (claro) pra combinar com o tema
@@ -1910,7 +2029,8 @@ HTML = """<!doctype html>
   }
 
   .mapa-grid{display:grid;grid-template-columns:1fr;gap:9px 18px;align-content:start;
-             height:100%;min-height:0;overflow-y:auto;padding-right:6px}
+             height:100%;min-height:0;overflow-y:auto;padding-right:6px;
+             position:relative;z-index:2}
   .mapa-grid::-webkit-scrollbar{width:6px}
   .mapa-grid::-webkit-scrollbar-track{background:transparent}
   .mapa-grid::-webkit-scrollbar-thumb{background:var(--line);border-radius:3px}
@@ -1975,6 +2095,19 @@ HTML = """<!doctype html>
   .funil-status{margin-top:9px;font-size:11.5px;color:var(--cinza-claro)}
   .funil-status.live{color:var(--verde)}
   .funil-status.erro{color:var(--ambar)}
+  .funil-aprov{margin-top:10px;display:flex;flex-direction:column;gap:9px}
+  .aprov-item{border:1px solid rgba(124,92,247,.35);border-radius:8px;padding:10px 12px;
+              background:rgba(124,92,247,.05)}
+  .aprov-topo{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+  .aprov-topo b{font-size:12.5px;color:var(--cinza-claro)}
+  .aprov-topo .h{font-size:10.5px;color:var(--muted)}
+  .aprov-motivo{font-size:11px;color:var(--ambar);margin:4px 0 6px}
+  .aprov-texto{white-space:pre-wrap;word-break:break-word;font-size:11.5px;
+               line-height:1.5;color:var(--cinza-claro);background:rgba(0,0,0,.25);
+               border-radius:6px;padding:8px 10px;margin:0 0 6px;
+               font-family:inherit;max-height:220px;overflow:auto}
+  .aprov-bant{font-size:10.5px;color:var(--muted);margin-bottom:8px}
+  .aprov-acoes{display:flex;gap:7px;flex-wrap:wrap}
   .funil-ultima{margin-top:6px;font-size:11.5px;color:var(--muted);
                 border-top:1px solid rgba(255,255,255,.06);padding-top:6px}
   .funil-ultima b{color:var(--violeta);text-transform:uppercase;font-size:10.5px;letter-spacing:.05em}
@@ -2024,6 +2157,28 @@ HTML = """<!doctype html>
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         rota = urlparse(self.path).path
+        if rota == "/favicon.svg":
+            # mesmo glifo em grade usado no cartão de login — fundo escuro
+            # (combina com o tema dark do dashboard) pro ícone não ficar
+            # "flutuando" em branco na aba do navegador.
+            corpo = (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+                '<rect width="32" height="32" rx="6" fill="#111"/>'
+                '<rect x="3" y="3" width="6" height="6" rx="1.2" fill="#fafafa"/>'
+                '<rect x="3" y="13" width="6" height="6" rx="1.2" fill="#fafafa"/>'
+                '<rect x="3" y="23" width="6" height="6" rx="1.2" fill="#fafafa"/>'
+                '<rect x="13" y="23" width="6" height="6" rx="1.2" fill="#fafafa"/>'
+                '<rect x="23" y="23" width="6" height="6" rx="1.2" fill="#fafafa"/>'
+                '</svg>'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(corpo)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self.wfile.write(corpo)
+            return
+
         if rota == "/app.js":
             corpo = APP_JS.encode("utf-8")
             self.send_response(200)
@@ -2288,6 +2443,58 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             self._json({"ok": False, "erro": "ação desconhecida"}, 400); return
+
+        if rota == "/api/funil/aprovar":
+            # Aprovação INDIVIDUAL de uma resposta sugerida pelo agente BANT.
+            # Nada sai pra escola sem passar por aqui (shadow mode).
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                corpo = json.loads(self.rfile.read(n).decode() or "{}")
+            except Exception:
+                self._json({"ok": False, "erro": "payload inválido"}, 400); return
+            cid = (corpo.get("company_id") or "").strip()
+            if not cid:
+                self._json({"ok": False, "erro": "company_id obrigatório"}, 400); return
+
+            sys.path.insert(0, str(AQUI / "scripts"))
+            from funil_interacoes import (escalonamento_pendente,
+                                          resolver_escalonamento)
+
+            pend = escalonamento_pendente(cid)
+            if not pend:
+                self._json({"ok": False,
+                            "erro": "não há resposta pendente para esse lead"}, 404)
+                return
+
+            if corpo.get("recusar"):
+                resolver_escalonamento(cid, aprovado=False)
+                self._json({"ok": True, "enviado": False, "motivo": "descartada"})
+                return
+
+            texto_final = corpo.get("texto_final")
+            if texto_final is None:
+                texto_final = pend.get("resposta_sugerida") or ""
+            if not texto_final:
+                self._json({"ok": False,
+                            "erro": "não há texto para enviar"}, 400); return
+
+            try:
+                import respostas_funil as rf
+                por_id = {}
+                try:
+                    from sync_schools_crm import api, PROJECT_ID
+                    res = api("GET",
+                              f'/companies?filter=projetoId[eq]:"{PROJECT_ID}"&limit=300')
+                    por_id = {c["id"]: c for c in
+                              res.get("data", {}).get("companies", [])}
+                except Exception:
+                    pass
+                canais = rf._enviar_aprovado(cid, por_id, pend, texto_final)
+                resolver_escalonamento(cid, aprovado=True, texto_final=texto_final)
+                self._json({"ok": True, "enviado": bool(canais), "canais": canais})
+            except Exception as e:
+                self._json({"ok": False, "erro": str(e)[:200]}, 500)
+            return
 
         if rota == "/api/vocabulario":
             try:

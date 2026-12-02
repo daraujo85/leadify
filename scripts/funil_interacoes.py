@@ -186,6 +186,34 @@ def contagem_bot_consecutivo(company_id: str) -> int:
     return contagem
 
 
+def escalonamentos_pendentes() -> list:
+    """Todos os leads com escalonamento pendente, do mais recente pro mais
+    antigo. Alimenta a fila "Respostas sugeridas aguardando aprovação" do
+    painel — o Diego vê o texto integral antes de aprovar (por item)."""
+    dados = carregar_interacoes()
+    pendentes = []
+    for cid, entrada in dados.items():
+        pend = (entrada or {}).get("escalonamento_pendente")
+        if not pend:
+            continue
+        bant = {}
+        interacoes = (entrada or {}).get("interacoes") or []
+        for inter in reversed(interacoes):
+            if inter.get("bant"):
+                bant = inter["bant"]
+                break
+        pendentes.append({
+            "company_id": cid,
+            "motivo": pend.get("motivo") or "",
+            "resposta_sugerida": pend.get("resposta_sugerida") or "",
+            "contexto": pend.get("contexto") or {},
+            "em": pend.get("em") or "",
+            "bant": bant,
+        })
+    pendentes.sort(key=lambda p: p.get("em") or "", reverse=True)
+    return pendentes
+
+
 if __name__ == "__main__":
     # Smoke test do próprio módulo (Task 5, Step 3 do plano).
     registrar_interacao("teste-id", "whatsapp", "oi",

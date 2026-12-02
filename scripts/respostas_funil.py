@@ -22,6 +22,8 @@ Uso:
   python3 scripts/respostas_funil.py --desde <timestamp>
 """
 import argparse
+import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -33,6 +35,14 @@ sys.path.insert(0, str(RAIZ / "scripts"))
 from scripts.sync_schools_crm import api, PROJECT_ID
 from scripts.classificador_resposta import classificar_resposta
 from scripts.funil_interacoes import registrar_interacao, contato_atual, ja_processado
+from scripts import agente_bant
+from scripts.funil_interacoes import (
+    carregar_interacoes,
+    escalonamento_pendente,
+    escalonamentos_pendentes,
+    marcar_escalonamento,
+    resolver_escalonamento,
+)
 
 # Status onde já vale a pena ler resposta (lead já foi contatado em algum
 # canal, ou já está em conversa).
@@ -174,9 +184,33 @@ def _disparar_para_novo_contato(company_id, nome_escola, novo_contato, indicado_
     return disparados
 
 
+def _shadow_ativo() -> bool:
+    """Shadow mode ligado: o agente escala TUDO pra aprovação do Diego.
+    Nada é enviado ao lead sem aprovação explícita por item."""
+    return os.environ.get("AGENTE_BANT_SHADOW") == "1"
+
+
+def _decidir_acao(decisao: dict, shadow: bool = False) -> str:
+    """Traduz o retorno do agente BANT na ação do funil:
+    "bot_detectado" | "escalar" | "enviar" | "erro".
+
+    Determinística e testável (sem rede, sem CRM). No shadow mode NUNCA
+    retorna "enviar" — é a trava que garante que nada sai sozinho
+    durante o período de validação.
+    """
+    acao = (decisao or {}).get("acao") or "erro"
+    if acao == "enviar" and shadow:
+        return "escalar"
+    return acao
+
+
 def _processar_uma_resposta(resp, por_id, dry_run=False):
-    """Processa 1 resposta já lida: classifica, avança status, registra
-    interação, troca contato e dispara pro novo contato se aplicável.
+    """Processa 1 resposta já lida: o agente BANT decide, o funil avança
+    status, registra interação e troca o contato quando a troca está
+    aprovada.
+
+    A troca de contato NÃO dispara mais automaticamente: fica esperando
+    aprovação do Diego (evita mensagem duplicada — agente + template).
     Devolve (avancou: bool, novo_contato_disparado: bool)."""
     cid = resp["company_id"]
     canal = resp["canal"]
@@ -190,10 +224,34 @@ def _processar_uma_resposta(resp, por_id, dry_run=False):
     nome_escola = empresa.get("name") or "sua escola"
     status_atual = (empresa.get("statusProspeccao") or "").upper()
 
-    classificacao = classificar_resposta(texto, nome_escola)
-    intencao = classificacao.get("intencao")
-    novo_contato = classificacao.get("novo_contato")
-    resumo = classificacao.get("resumo") or ""
+    decisao = agente_bant.processar_turno(cid, texto, canal, nome_escola)
+    acao = _decidir_acao(decisao, shadow=_shadow_ativo())
+
+    if acao == "bot_detectado":
+        # O agente já registrou a interação (com bot_detectado=True).
+        # Nenhuma ação, sem avanço de status.
+        return False, False
+
+    if acao == "erro":
+        motivo = decisao.get("motivo") or "erro do agente"
+        _append_observacao(cid, f"[funil {time.strftime('%d/%m/%Y %H:%M')}] "
+                                f"via {canal}: AGENTE FALHOU — {motivo}",
+                           dry_run=dry_run)
+        return False, False
+
+    if acao == "escalar":
+        # O agente já marcou o escalonamento e avisou o Diego. O lead fica
+        # pausado: nenhum envio, nenhuma troca de contato, status não avança.
+        _append_observacao(cid, f"[funil {time.strftime('%d/%m/%Y %H:%M')}] "
+                                f"via {canal}: aguardando aprovação do Diego — "
+                                f"{decisao.get('motivo') or 'escalado'}",
+                           dry_run=dry_run)
+        return False, False
+
+    # acao == "enviar"
+    intencao = decisao.get("intencao") or "outro"
+    novo_contato = decisao.get("novo_contato")
+    resumo = (decisao.get("motivo") or decisao.get("resposta_sugerida") or "")[:300]
 
     novo_status = _MAPA_STATUS_POR_INTENCAO.get(intencao)
     if not novo_status and intencao in ("interesse", "outro") and status_atual != "RESPONDEU":
@@ -209,6 +267,8 @@ def _processar_uma_resposta(resp, por_id, dry_run=False):
 
     disparados = []
     if novo_contato and (novo_contato.get("email") or novo_contato.get("whatsapp")):
+        # Troca de contato: substitui o campo no CRM, mas o DISPARO fica
+        # pra aprovação do Diego (evita duplicar mensagem).
         acoes.append("contato substituído")
         if not dry_run:
             patch = {}
@@ -218,20 +278,119 @@ def _processar_uma_resposta(resp, por_id, dry_run=False):
                 patch["whatsappContato"] = novo_contato["whatsapp"]
             if patch:
                 api("PATCH", f"/companies/{cid}", patch)
-        disparados = _disparar_para_novo_contato(cid, nome_escola, novo_contato, canal, dry_run)
-        if disparados:
-            acoes.append(f"mensagem disparada ({', '.join(disparados)})")
+            marcar_escalonamento(
+                cid, "troca de contato indicada",
+                decisao.get("resposta_sugerida") or "",
+                {"canal": canal, "novo_contato": novo_contato})
+        acoes.append("troca de contato aguardando aprovação")
 
     acao_tomada = "; ".join(acoes) if acoes else "nenhuma ação (sem avanço de status)"
     nota = (f"[funil {time.strftime('%d/%m/%Y %H:%M')}] via {canal}: {resumo} "
             f"({acao_tomada})")
     _append_observacao(cid, nota, dry_run=dry_run)
 
-    if not dry_run:
-        registrar_interacao(cid, canal, texto, classificacao, acao_tomada)
-
     avancou = bool(novo_status and _indice_avanco(novo_status) > _indice_avanco(status_atual))
     return avancou, bool(disparados)
+
+
+def _numero_diego() -> str:
+    """Número do Diego, do env var. NUNCA hardcode — o número muda por
+    máquina/instalação."""
+    return re.sub(r"\D", "", os.environ.get("WPP_CONTACT_DIEGO", "") or "")
+
+
+def _enviar_aprovado(company_id, por_id, pend, texto_final, dry_run=False):
+    """Envia ao lead a resposta que o Diego aprovou. Usa o sender do canal
+    que estava em contexto. Devolve lista de canais em que disparou."""
+    disparados = []
+    empresa = por_id.get(company_id, {})
+    nome_escola = empresa.get("name") or "sua escola"
+    contexto = pend.get("contexto") or {}
+    canal = contexto.get("canal") or "whatsapp"
+    novo_contato = contexto.get("novo_contato") or {}
+
+    if not texto_final:
+        return disparados
+
+    # Se a aprovação era de uma troca de contato, o destinatário é o novo.
+    email = novo_contato.get("email") or empresa.get("emailContato")
+    whatsapp = novo_contato.get("whatsapp") or empresa.get("whatsappContato")
+
+    if canal == "email" and email:
+        if dry_run:
+            print(f"   [DRY-RUN] enviaria e-mail aprovado para {email}")
+            disparados.append("email")
+        else:
+            try:
+                import email_direct_sender as es
+                assunto = es.ASSUNTO.format(nome_escola=nome_escola)
+                res = es.enviar_email(email, assunto, texto_final)
+                if res.get("success"):
+                    disparados.append("email")
+            except Exception as e:
+                print(f"   ⚠️ falha ao enviar e-mail aprovado: {e}", file=sys.stderr)
+
+    elif canal == "whatsapp" and whatsapp:
+        if dry_run:
+            print(f"   [DRY-RUN] enviaria WhatsApp aprovado para {whatsapp}")
+            disparados.append("whatsapp")
+        else:
+            try:
+                import whatsapp_direct_sender as ws
+                ok_api, _ = ws._enviar_whatsapp_real(whatsapp, texto_final)
+                entregue = ok_api or ws.confirmar_entrega(whatsapp, texto_final)
+                if entregue:
+                    disparados.append("whatsapp")
+                    st = ws.carregar_estado_agente()
+                    ws.registrar_envio_agente(st, company_id, nome_escola, whatsapp)
+            except Exception as e:
+                print(f"   ⚠️ falha ao enviar WhatsApp aprovado: {e}", file=sys.stderr)
+
+    elif canal == "instagram":
+        # Instagram não tem como disparar pra handle citado em texto.
+        print("   ℹ️ canal instagram: sem disparo automático (só resposta em thread)",
+              file=sys.stderr)
+
+    return disparados
+
+
+def _processar_respostas_diego(desde_ts, por_id, dry_run=False):
+    """Lê as mensagens novas do Diego e resolve os escalonamentos pendentes:
+    a aprovação dele libera o envio da resposta ao lead.
+    Devolve (aprovados: int, disparados: list[str])."""
+    from scripts import escalonamento_wpp
+    from scripts.leitor_whatsapp_respostas import ler_respostas_whatsapp
+
+    numero = _numero_diego()
+    if not numero:
+        return 0, []
+
+    try:
+        mensagens = ler_respostas_whatsapp(desde_ts, {numero: "__diego__"})
+    except Exception as e:
+        print(f"⚠️  leitor de WhatsApp (Diego) falhou: {e}", file=sys.stderr)
+        return 0, []
+
+    aprovados, disparados_total = 0, []
+    for m in mensagens:
+        texto = m.get("texto") or ""
+        try:
+            d = escalonamento_wpp.processar_resposta_diego(texto)
+        except Exception:
+            continue
+        if not d:
+            continue
+        cid = d.get("company_id")
+        pend = escalonamento_pendente(cid) or {}
+        texto_final = d.get("texto_final") or pend.get("resposta_sugerida") or ""
+        resolver_escalonamento(cid, True, d.get("texto_final"))
+        if not dry_run:
+            canais = _enviar_aprovado(cid, por_id, pend, texto_final)
+            disparados_total.extend(canais)
+        else:
+            print(f"   [DRY-RUN] liberaria resposta do Diego para o lead {cid}")
+        aprovados += 1
+    return aprovados, disparados_total
 
 
 def processar_todos(desde_ts: float, dry_run: bool = False) -> dict:
@@ -249,6 +408,17 @@ def processar_todos(desde_ts: float, dry_run: bool = False) -> dict:
         return resumo
 
     numeros, handles, emails, por_id = _montar_mapas_conhecidos(companies)
+
+    # Unblock primeiro: a resposta do Diego libera o lead antes de processar
+    # as respostas dos leads (senão a mesma resposta seria reprocessada).
+    try:
+        aprovados, disparados = _processar_respostas_diego(desde_ts, por_id,
+                                                           dry_run=dry_run)
+        resumo["aprovados_diego"] = aprovados
+        resumo["disparados"] = disparados
+    except Exception as e:
+        resumo["erros"].append(f"falha ao processar resposta do Diego: {e}")
+
     respostas = _ler_todas_respostas(desde_ts, numeros, handles, emails)
 
     for resp in respostas:
@@ -284,4 +454,24 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--smoke" in sys.argv:
+        # Smoke test da decisão de ação (determinístico, sem rede/CRM).
+        def test_decidir_acao_normal():
+            assert _decidir_acao({"acao": "enviar"}, shadow=False) == "enviar"
+            assert _decidir_acao({"acao": "bot_detectado"}) == "bot_detectado"
+            assert _decidir_acao({"acao": "escalar"}) == "escalar"
+            assert _decidir_acao({"acao": "erro"}) == "erro"
+
+        def test_shadow_nunca_envia():
+            assert _decidir_acao({"acao": "enviar"}, shadow=True) == "escalar"
+
+        def test_acao_desconhecida_vira_erro():
+            assert _decidir_acao({}) == "erro"
+            assert _decidir_acao({"acao": "inventado"}) == "inventado"
+
+        for _t in (test_decidir_acao_normal, test_shadow_nunca_envia,
+                   test_acao_desconhecida_vira_erro):
+            _t()
+        print("OK — smoke test do funil passou.")
+    else:
+        main()
