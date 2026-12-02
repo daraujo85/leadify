@@ -10,13 +10,21 @@ LAUNCHD_LABEL="${LAUNCHD_LABEL:?defina LAUNCHD_LABEL (ex: com.exemplo.leadify)}"
 PUBLIC_URL="${PUBLIC_URL:-}"
 
 echo "→ build do React"
-( cd "$ORIGEM/dash-app" && npx vite build --logLevel error )
+# O front-end hoje é JS embutido em scripts/dash.py — o app React (dash-app)
+# foi removido. Se a pasta voltar a existir, o build continua valendo.
+if [ -d "$ORIGEM/dash-app" ]; then
+  ( cd "$ORIGEM/dash-app" && npx vite build --logLevel error )
+else
+  echo "  (sem dash-app — front-end embutido em dash.py)"
+fi
 
 echo "→ sincronizando para $DEST"
 mkdir -p "$DEST"
 rsync -a --delete "$ORIGEM/scripts/" "$DEST/scripts/" \
   --exclude '__pycache__' --exclude '*.pyc'
-rsync -a --delete "$ORIGEM/dash-app/dist/" "$DEST/dash-app/dist/"
+if [ -d "$ORIGEM/dash-app/dist" ]; then
+  rsync -a --delete "$ORIGEM/dash-app/dist/" "$DEST/dash-app/dist/"
+fi
 # estado: preserva o que já está lá, copia só o que falta
 for f in .validacao-progresso.json .cache-perfis.json .vocabulario.json \
          .validacao-estado.json .leadify-segredo; do

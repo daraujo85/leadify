@@ -22,9 +22,9 @@ from email.utils import formataddr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.sync_schools_crm import api, PROJECT_ID
+from scripts.sync_schools_crm import api, PROJECT_ID, eh_cidade_hispana
 
-MAX_DAILY_SENDS = 30
+MAX_DAILY_SENDS = 100
 
 # Horário comercial: evita enviar de madrugada (parece menos automatizado).
 HORA_INICIO, HORA_FIM = 8, 20
@@ -56,10 +56,11 @@ def escrever_estado_exec(**campos):
     tmp.replace(ESTADO_EXEC)
 
 ASSUNTO = "Parceria gratuita de Robótica, IA e Front-End para {nome_escola}"
+ASSUNTO_ES = "Alianza gratuita de Robótica, IA y Front-End para {nome_escola}"
 
 COPY_TEMPLATE = """Olá, equipe {nome_escola}!
 
-Sou o Diego Araújo, diretor da DevSync aqui em Teresópolis e fundador da Garagem do Código.
+Sou o Diego Araujo, diretor da DevSync aqui em Teresópolis e fundador da Garagem do Código.
 
 Estamos abrindo parceria com escolas selecionadas da região para oferecer nossa trilha de Robótica, Front-End e Inteligência Artificial aos alunos — com custo zero para o colégio e 1 mês de turma piloto gratuita (incluindo acesso liberado ao nosso tutor inteligente EstudaJunto para reforço escolar).
 
@@ -69,7 +70,25 @@ https://wa.me/552120419478
 Ou conheça mais em garagemdocodigo.com.br
 
 Abraço,
-Diego Araújo
+Diego Araujo
+Garagem do Código / DevSync
+"""
+
+# Mesma copy, em espanhol — usada quando a escola é de uma cidade
+# hispanofalante (ver sync_schools_crm.eh_cidade_hispana).
+COPY_TEMPLATE_ES = """¡Hola, equipo {nome_escola}!
+
+Soy Diego Araujo, director de DevSync en Teresópolis (Brasil) y fundador de Garagem do Código.
+
+Estamos abriendo una alianza con escuelas seleccionadas de la región para ofrecer nuestra trilla de Robótica, Front-End e Inteligencia Artificial a los alumnos — sin costo para el colegio y 1 mes de curso piloto gratuito (incluyendo acceso liberado a nuestro tutor inteligente EstudaJunto para refuerzo escolar).
+
+Si tiene sentido para la coordinación pedagógica, escríbame por WhatsApp para resolver dudas y coordinar el piloto:
+https://wa.me/552120419478
+
+O conozca más en garagemdocodigo.com.br
+
+Saludos,
+Diego Araujo
 Garagem do Código / DevSync
 """
 
@@ -133,13 +152,20 @@ def _env_smtp():
     return out
 
 
-def format_copy(nome_escola):
+def format_copy(nome_escola, cidade=None):
     nome_limpo = nome_escola
-    for prefix in ("Colégio e Curso ", "Colégio ", "Escola ", "Centro Educacional Infantil ", "Centro Educacional "):
+    for prefix in ("Colégio e Curso ", "Colégio ", "Escola ", "Centro Educacional Infantil ",
+                  "Centro Educacional ", "Colegio ", "Escuela ", "Centro Educativo "):
         if nome_limpo.startswith(prefix):
             nome_limpo = nome_limpo[len(prefix):]
             break
-    return COPY_TEMPLATE.format(nome_escola=nome_limpo.strip())
+    template = COPY_TEMPLATE_ES if eh_cidade_hispana(cidade) else COPY_TEMPLATE
+    return template.format(nome_escola=nome_limpo.strip())
+
+
+def format_assunto(nome_escola, cidade=None):
+    template = ASSUNTO_ES if eh_cidade_hispana(cidade) else ASSUNTO
+    return template.format(nome_escola=nome_escola)
 
 
 def enviar_email(destino, assunto, corpo, dry_run=False):
@@ -150,7 +176,7 @@ def enviar_email(destino, assunto, corpo, dry_run=False):
     try:
         msg = MIMEText(corpo, "plain", "utf-8")
         msg["Subject"] = assunto
-        msg["From"] = formataddr(("Diego Araújo — Garagem do Código", env["SMTP_USERNAME"]))
+        msg["From"] = formataddr(("Diego Araujo — Garagem do Código", env["SMTP_USERNAME"]))
         msg["To"] = destino
 
         ctx = ssl.create_default_context()
@@ -241,6 +267,7 @@ def main():
         nome = school["name"]
         email = school["emailContato"]
         cid = school["id"]
+        cidade = school.get("cidade")
 
         if not args.dry_run and not ainda_elegivel(cid):
             print(f"\n[{idx+1}/{len(schools)}] Pulando: {nome} ({email}) — status mudou no CRM durante a rodada (ex: marcado FORA).")
@@ -251,8 +278,8 @@ def main():
         escrever_estado_exec(rodando=True, fase="processando", indice=idx + 1, total=len(schools),
                              lead={"nome": nome, "ig": email}, etapa="enviando e-mail",
                              ultimo=ultimo_resultado)
-        assunto = ASSUNTO.format(nome_escola=nome)
-        corpo = format_copy(nome)
+        assunto = format_assunto(nome, cidade)
+        corpo = format_copy(nome, cidade)
 
         res = enviar_email(email, assunto, corpo, dry_run=args.dry_run)
         print(f"  Resultado: {res.get('status')}")

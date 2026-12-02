@@ -79,7 +79,7 @@ deixe "resposta_sugerida" como null e sinalize em "escalar".
 auto-confirmação), não tente conduzir conversa: deixe "resposta_sugerida" \
 como null.
 - Mensagem curta, cordial, em português do Brasil. Sem enrolação, sem \
-markdown, sem emoji em excesso. Assine como Diego Araújo (Garagem do \
+markdown, sem emoji em excesso. Assine como Diego Araujo (Garagem do \
 Código).
 
 Responda SOMENTE um JSON, sem texto antes ou depois:

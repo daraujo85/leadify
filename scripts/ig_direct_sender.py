@@ -14,9 +14,9 @@ from pathlib import Path
 
 # Adiciona o diretório atual ao path para importar sync_schools_crm
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.sync_schools_crm import api, PROJECT_ID
+from scripts.sync_schools_crm import api, PROJECT_ID, eh_cidade_hispana
 
-MAX_DAILY_SENDS = 15
+MAX_DAILY_SENDS = 30
 MIN_DELAY_SECONDS = 180
 MAX_DELAY_SECONDS = 300
 
@@ -48,13 +48,26 @@ def escrever_estado_exec(**campos):
 
 COPY_TEMPLATE = """Olá, equipe {nome_escola}! Tudo bem?
 
-Sou o Diego Araújo, diretor da DevSync aqui em Teresópolis e fundador da Garagem do Código.
+Sou o Diego Araujo, diretor da DevSync aqui em Teresópolis e fundador da Garagem do Código.
 
 Estamos abrindo parceria com escolas selecionadas da região para oferecer nossa trilha de Robótica, Front-End e Inteligência Artificial aos alunos — com custo zero para o colégio e 1 mês de turma piloto gratuita (incluindo acesso liberado ao nosso tutor inteligente EstudaJunto para reforço escolar).
 
 Publicamos um vídeo rápido de 45 segundos aqui no nosso perfil explicando como funciona a parceria.
 
 Se fizer sentido para a coordenação pedagógica, me chame direto no WhatsApp para tirar dúvidas e combinarmos o piloto:
+https://wa.me/552120419478"""
+
+# Mesma copy, em espanhol — usada quando a escola é de uma cidade
+# hispanofalante (ver sync_schools_crm.eh_cidade_hispana).
+COPY_TEMPLATE_ES = """¡Hola, equipo {nome_escola}! ¿Todo bien?
+
+Soy Diego Araujo, director de DevSync en Teresópolis (Brasil) y fundador de Garagem do Código.
+
+Estamos abriendo una alianza con escuelas seleccionadas de la región para ofrecer nuestra trilla de Robótica, Front-End e Inteligencia Artificial a los alumnos — sin costo para el colegio y 1 mes de curso piloto gratuito (incluyendo acceso liberado a nuestro tutor inteligente EstudaJunto para refuerzo escolar).
+
+Publicamos un video rápido de 45 segundos en nuestro perfil explicando cómo funciona la alianza.
+
+Si tiene sentido para la coordinación pedagógica, escríbame directo por WhatsApp para resolver dudas y coordinar el piloto:
 https://wa.me/552120419478"""
 
 def _hoje():
@@ -157,14 +170,16 @@ def ainda_elegivel(cid):
         # mas também não é garantia — só o melhor esforço.
         return True
 
-def format_copy(nome_escola):
+def format_copy(nome_escola, cidade=None):
     # Limpa sufixos comuns para ficar natural
     nome_limpo = nome_escola
-    for prefix in ("Colégio e Curso ", "Colégio ", "Escola ", "Centro Educacional Infantil ", "Centro Educacional "):
+    for prefix in ("Colégio e Curso ", "Colégio ", "Escola ", "Centro Educacional Infantil ",
+                  "Centro Educacional ", "Colegio ", "Escuela ", "Centro Educativo "):
         if nome_limpo.startswith(prefix):
             nome_limpo = nome_limpo[len(prefix):]
             break
-    return COPY_TEMPLATE.format(nome_escola=nome_limpo.strip())
+    template = COPY_TEMPLATE_ES if eh_cidade_hispana(cidade) else COPY_TEMPLATE
+    return template.format(nome_escola=nome_limpo.strip())
 
 def run_harness_script(py_code):
     import subprocess
@@ -360,6 +375,7 @@ def main():
         nome = school["name"]
         ig = school["instagramContato"]
         cid = school["id"]
+        cidade = school.get("cidade")
 
         if not args.dry_run and not ainda_elegivel(cid):
             print(f"\n[{idx+1}/{len(schools)}] Pulando: {nome} (@{ig}) — status mudou no CRM durante a rodada (ex: marcado FORA).")
@@ -370,7 +386,7 @@ def main():
         escrever_estado_exec(rodando=True, fase="processando", indice=idx + 1, total=len(schools),
                              lead={"nome": nome, "ig": ig}, etapa="abrindo perfil no Instagram",
                              ultimo=ultimo_resultado)
-        msg = format_copy(nome)
+        msg = format_copy(nome, cidade)
 
         res = send_direct_to_profile(ig, msg, dry_run=args.dry_run)
         print(f"  Resultado: {res.get('status')}")

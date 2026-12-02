@@ -75,7 +75,7 @@ def escrever_estado_exec(**campos):
 
 COPY_TEMPLATE = """Olá, equipe {nome_escola}! Tudo bem?
 
-Sou o Diego Araújo, diretor da DevSync aqui em Teresópolis e fundador da Garagem do Código.
+Sou o Diego Araujo, diretor da DevSync aqui em Teresópolis e fundador da Garagem do Código.
 
 Estamos abrindo parceria com escolas selecionadas da região para oferecer nossa trilha de Robótica, Front-End e Inteligência Artificial aos alunos — com custo zero para o colégio e 1 mês de turma piloto gratuita (incluindo acesso liberado ao nosso tutor inteligente EstudaJunto para reforço escolar).
 
@@ -87,7 +87,7 @@ Conheça mais sobre a iniciativa em: https://garagemdocodigo.com.br"""
 # hispanofalante (ver sync_schools_crm.eh_cidade_hispana).
 COPY_TEMPLATE_ES = """¡Hola, equipo {nome_escola}! ¿Todo bien?
 
-Soy Diego Araújo, director de DevSync en Teresópolis (Brasil) y fundador de Garagem do Código.
+Soy Diego Araujo, director de DevSync en Teresópolis (Brasil) y fundador de Garagem do Código.
 
 Estamos abriendo una alianza con escuelas seleccionadas de la región para ofrecer nuestra trilla de Robótica, Front-End e Inteligencia Artificial a los alumnos — sin costo para el colegio y 1 mes de curso piloto gratuito (incluyendo acceso liberado a nuestro tutor inteligente EstudaJunto para refuerzo escolar).
 
