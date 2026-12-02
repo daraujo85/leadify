@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.sync_schools_crm import api, PROJECT_ID, eh_cidade_hispana
 
-MAX_DAILY_SENDS = 30
+MAX_DAILY_SENDS = int(os.environ.get("IG_MAX_DAILY_SENDS_OVERRIDE") or 30)
 MIN_DELAY_SECONDS = 180
 MAX_DELAY_SECONDS = 300
 
