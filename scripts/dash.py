@@ -2472,8 +2472,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             texto_final = corpo.get("texto_final")
+            sugerida_original = pend.get("resposta_sugerida") or ""
+            # "sem edição" = o Diego aprovou como estava (não mandou texto_final,
+            # ou mandou o mesmo texto). Qualquer texto diferente é edição e zera
+            # o contador de validação do shadow mode.
+            editado = texto_final is not None and texto_final.strip() != sugerida_original.strip()
             if texto_final is None:
-                texto_final = pend.get("resposta_sugerida") or ""
+                texto_final = sugerida_original
             if not texto_final:
                 self._json({"ok": False,
                             "erro": "não há texto para enviar"}, 400); return
@@ -2491,7 +2496,36 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 canais = rf._enviar_aprovado(cid, por_id, pend, texto_final)
                 resolver_escalonamento(cid, aprovado=True, texto_final=texto_final)
-                self._json({"ok": True, "enviado": bool(canais), "canais": canais})
+
+                aviso_validacao = None
+                try:
+                    from shadow_validacao import registrar_aprovacao
+                    v = registrar_aprovacao(cid, editado=editado)
+                    if v.get("_atingiu_agora"):
+                        # Desligamento automático (decisão do Diego, 2026-12-02):
+                        # 10 aprovações sem edição seguidas = shadow mode desliga
+                        # sozinho (_shadow_ativo() em respostas_funil.py checa
+                        # shadow_validacao.ja_desligou()). Isto é um AVISO, não
+                        # um pedido de confirmação — nada espera resposta do Diego.
+                        aviso_validacao = (
+                            "Shadow mode do agente BANT desligado automaticamente: "
+                            "10 respostas aprovadas sem edição seguidas. A partir "
+                            "de agora o agente envia direto, sem passar pela fila "
+                            "de aprovação — os gatilhos de risco continuam "
+                            "escalando normalmente.")
+                        try:
+                            from escalonamento_wpp import notificar_diego
+                            notificar_diego("__shadow_meta__", "Agente BANT",
+                                           "validação concluída", aviso_validacao)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+                resp = {"ok": True, "enviado": bool(canais), "canais": canais}
+                if aviso_validacao:
+                    resp["aviso_validacao"] = aviso_validacao
+                self._json(resp)
             except Exception as e:
                 self._json({"ok": False, "erro": str(e)[:200]}, 500)
             return

@@ -186,7 +186,19 @@ def _disparar_para_novo_contato(company_id, nome_escola, novo_contato, indicado_
 
 def _shadow_ativo() -> bool:
     """Shadow mode ligado: o agente escala TUDO pra aprovação do Diego.
-    Nada é enviado ao lead sem aprovação explícita por item."""
+    Nada é enviado ao lead sem aprovação explícita por item.
+
+    Desliga sozinho (decisão do Diego, 2026-12-02) quando
+    shadow_validacao registra 10 aprovações consecutivas sem edição —
+    checa isso ANTES da env var, então mesmo que AGENTE_BANT_SHADOW=1
+    continue setado no run.sh, o funil para de escalar tudo assim que a
+    meta de validação for atingida."""
+    try:
+        from scripts.shadow_validacao import ja_desligou
+        if ja_desligou():
+            return False
+    except Exception:
+        pass
     return os.environ.get("AGENTE_BANT_SHADOW") == "1"
 
 
