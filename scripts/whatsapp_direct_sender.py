@@ -35,7 +35,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.sync_schools_crm import api, PROJECT_ID
+from scripts.sync_schools_crm import api, PROJECT_ID, eh_cidade_hispana
 
 MAX_DAILY_SENDS = 5
 
@@ -82,6 +82,18 @@ Estamos abrindo parceria com escolas selecionadas da região para oferecer nossa
 Se fizer sentido para a coordenação pedagógica, podemos conversar por aqui para tirar dúvidas e combinarmos o piloto.
 
 Conheça mais sobre a iniciativa em: https://garagemdocodigo.com.br"""
+
+# Mesma copy, em espanhol — usada quando a escola é de uma cidade
+# hispanofalante (ver sync_schools_crm.eh_cidade_hispana).
+COPY_TEMPLATE_ES = """¡Hola, equipo {nome_escola}! ¿Todo bien?
+
+Soy Diego Araújo, director de DevSync en Teresópolis (Brasil) y fundador de Garagem do Código.
+
+Estamos abriendo una alianza con escuelas seleccionadas de la región para ofrecer nuestra trilla de Robótica, Front-End e Inteligencia Artificial a los alumnos — sin costo para el colegio y 1 mes de curso piloto gratuito (incluyendo acceso liberado a nuestro tutor inteligente EstudaJunto para refuerzo escolar).
+
+Si tiene sentido para la coordinación pedagógica, podemos conversar por aquí para resolver dudas y coordinar el piloto.
+
+Conozca más sobre la iniciativa en: https://garagemdocodigo.com.br"""
 
 
 def _hoje():
@@ -132,16 +144,73 @@ def registrar_envio(st, cid, nome, whatsapp):
     salvar_estado(st)
 
 
-def format_copy(nome_escola):
+# Budget separado para o agente conversacional (leads já engajados em
+# conversa, não prospecção fria) — não compartilha cota nem arquivo de
+# estado com MAX_DAILY_SENDS/STATE_FILE acima. Lead quente não pode
+# ficar esperando atrás de contato frio no mesmo teto diário.
+MAX_DAILY_SENDS_AGENTE = 20
+STATE_FILE_AGENTE = Path(__file__).resolve().parent.parent / ".agente-bant-estado.json"
+
+
+def carregar_estado_agente() -> dict:
+    if not STATE_FILE_AGENTE.exists():
+        return {"dia": _hoje(), "enviados": [], "historico": {}}
+    try:
+        st = json.loads(STATE_FILE_AGENTE.read_text())
+    except Exception:
+        return {"dia": _hoje(), "enviados": [], "historico": {}}
+    if st.get("dia") != _hoje():
+        st["dia"] = _hoje()
+        st["enviados"] = []
+    st.setdefault("enviados", [])
+    st.setdefault("historico", {})
+    return st
+
+
+def _salvar_estado_agente(st):
+    tmp = STATE_FILE_AGENTE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2))
+    tmp.replace(STATE_FILE_AGENTE)
+
+
+def enviados_hoje_agente(st) -> int:
+    return len(st.get("enviados", []))
+
+
+def pode_enviar_agente(st, limite: int, ignorar_horario: bool = False):
+    """ignorar_horario existe só para o smoke test deste módulo (não
+    depender da hora real do sistema) — nunca usar True em produção."""
+    usados = enviados_hoje_agente(st)
+    if usados >= MAX_DAILY_SENDS_AGENTE:
+        return False, f"teto diário do agente atingido ({usados}/{MAX_DAILY_SENDS_AGENTE})"
+    if usados >= limite:
+        return False, f"limite desta rodada do agente atingido ({limite})"
+    if not ignorar_horario:
+        hora = time.localtime().tm_hour
+        if not (HORA_INICIO <= hora < HORA_FIM):
+            return False, f"fora do horário comercial ({HORA_INICIO}h–{HORA_FIM}h; hora atual {hora}h)"
+    return True, ""
+
+
+def registrar_envio_agente(st, cid, nome, whatsapp) -> None:
+    st["enviados"].append({"id": cid, "nome": nome, "whatsapp": whatsapp,
+                           "em": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    st["historico"][cid] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    _salvar_estado_agente(st)
+
+
+def format_copy(nome_escola, cidade=None):
     nome_limpo = (nome_escola or "").strip()
     for prefix in (
         "Colégio e Curso ", "Colégio ", "Escola ",
         "Centro Educacional Infantil ", "Centro Educacional ",
+        "Colegio ", "Escuela ", "Centro Educativo ",
     ):
         if nome_limpo.startswith(prefix):
             nome_limpo = nome_limpo[len(prefix):].strip()
             break
-    return COPY_TEMPLATE.format(nome_escola=nome_limpo)
+    template = COPY_TEMPLATE_ES if eh_cidade_hispana(cidade) else COPY_TEMPLATE
+    return template.format(nome_escola=nome_limpo)
 
 
 # Status que indicam sessão ATIVA (pode enviar) — mesma lista usada pelo
@@ -221,8 +290,17 @@ def _enviar_whatsapp_real(numero, mensagem):
     — ok aqui é só o que a API respondeu, NÃO confie nele sozinho (ver bug
     no docstring do módulo); confirmar_entrega() é quem decide de verdade."""
     numero_limpo = re.sub(r"\D", "", numero or "")
-    if len(numero_limpo) < 11:
+    # Piso de 10 dígitos cobre números internacionais com código de país
+    # (ex: Colômbia 57+10, Chile 56+9) além do padrão BR (55+DDD+9 dígitos);
+    # abaixo disso não é número de verdade em nenhum país da região.
+    if len(numero_limpo) < 10:
         return False, f"número inválido após limpeza: '{numero}' -> '{numero_limpo}'"
+    # BR fixo (55+DDD+8 dígitos, 12 no total, sem o 9 de celular) não tem
+    # WhatsApp — bloqueia aqui como 2ª trava (1ª é na mineração, mas esse
+    # número pode entrar por outra via, ex: indicação de contato numa
+    # resposta de lead). Sem isso o POST "funciona" mas nunca entrega.
+    if numero_limpo.startswith("55") and len(numero_limpo) == 12:
+        return False, f"número parece fixo BR (sem 9º dígito), sem WhatsApp: '{numero}'"
     if not WPP_SH.exists():
         return False, f"wpp.sh não encontrado em {WPP_SH}"
 
@@ -308,6 +386,25 @@ def ainda_elegivel(cid):
         return True
 
 
+def _smoke_test_budget_agente():
+    """Teste do budget separado do agente conversacional (Task 5). Não
+    roda automaticamente — chamar explicitamente, nunca a partir de
+    `python3 scripts/whatsapp_direct_sender.py` sozinho (isso dispara
+    envio real de produção via main())."""
+    st = carregar_estado_agente()
+    antes = enviados_hoje_agente(st)
+    ok, motivo = pode_enviar_agente(st, limite=5, ignorar_horario=True)
+    assert ok is True, motivo
+    registrar_envio_agente(st, "cid-teste", "Escola Teste", "5500000000000")
+    assert enviados_hoje_agente(carregar_estado_agente()) == antes + 1
+    # limpa o registro de teste
+    st2 = carregar_estado_agente()
+    st2["enviados"] = [e for e in st2["enviados"] if e["id"] != "cid-teste"]
+    st2["historico"].pop("cid-teste", None)
+    _salvar_estado_agente(st2)
+    print("OK — smoke test do budget do agente passou.")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Envio controlado de WhatsApp de prospecção")
     parser.add_argument("--limit", type=int, default=1)
@@ -364,6 +461,7 @@ def main():
         nome = school["name"]
         whatsapp = school["whatsappContato"]
         cid = school["id"]
+        cidade = school.get("cidade")
 
         if not ainda_elegivel(cid):
             print(f"\n[{idx+1}/{len(schools)}] Pulando: {nome} ({whatsapp}) — status mudou no CRM durante a rodada (ex: marcado FORA).")
@@ -374,7 +472,7 @@ def main():
         escrever_estado_exec(rodando=True, fase="processando", indice=idx + 1, total=len(schools),
                              lead={"nome": nome, "ig": whatsapp}, etapa="enviando WhatsApp",
                              ultimo=ultimo_resultado)
-        mensagem = format_copy(nome)
+        mensagem = format_copy(nome, cidade)
 
         if args.dry_run:
             print("  [DRY-RUN] Manteria status PENDENTE no CRM.")
