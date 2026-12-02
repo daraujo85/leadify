@@ -3,12 +3,17 @@
 .fila-contato-estado.json
 .fila-contato-execucao.json
 .fila-contato-*.log
+.fila-contato-estado.tmp
 .funil-interacoes.json
 .funil-execucao.json
 .send-state.json
 .whatsapp-send-state.json
 .email-send-state.json
 .ig-inbox-estado.json
+# Estado do agente BANT (cota do agente conversacional + contador de
+# validação do shadow mode) — runtime, nunca versionado.
+.agente-bant-estado.json
+.agente-bant-validacao.json
 .validacao-estado.json
 .validacao-progresso.json
 .selectors.json
