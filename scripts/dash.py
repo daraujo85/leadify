@@ -1225,10 +1225,12 @@ function funilHtml() {
             <span class="h">${esc(a.contexto?.canal || "")} · ${esc(a.em || "")}</span>
           </div>
           <div class="aprov-motivo">${esc(a.motivo || "")}</div>
-          <pre class="aprov-texto">${esc(a.resposta_sugerida || "(sem resposta sugerida)")}</pre>
+          ${a.resposta_sugerida
+            ? `<pre class="aprov-texto">${esc(a.resposta_sugerida)}</pre>`
+            : `<div class="aprov-texto aprov-texto-vazio">${ic("help")} O agente não gerou resposta — provavelmente a pergunta da escola saiu do que o KB cobre, ou a mensagem era automática. Escreva o texto manualmente em "Editar e enviar", ou descarte.</div>`}
           ${a.bant ? `<div class="aprov-bant">BANT — autoridade: ${esc(a.bant.authority || "?")} · necessidade: ${esc(a.bant.need || "?")} · orçamento: ${esc(a.bant.budget || "?")} · prazo: ${esc(a.bant.timeline || "?")}</div>` : ""}
           <div class="aprov-acoes">
-            <button class="btn" data-aprovar="${esc(a.company_id || "")}">${ic("check")} Aprovar e enviar</button>
+            <button class="btn" data-aprovar="${esc(a.company_id || "")}" ${a.resposta_sugerida ? "" : "disabled"}>${ic("check")} Aprovar e enviar</button>
             <button class="btn" data-editar="${esc(a.company_id || "")}">${ic("edit")} Editar e enviar</button>
             <button class="btn" data-recusar="${esc(a.company_id || "")}">${ic("x")} Descartar</button>
           </div>
@@ -2106,6 +2108,8 @@ HTML = """<!doctype html>
                line-height:1.5;color:var(--cinza-claro);background:rgba(0,0,0,.25);
                border-radius:6px;padding:8px 10px;margin:0 0 6px;
                font-family:inherit;max-height:220px;overflow:auto}
+  .aprov-texto-vazio{color:var(--ambar);font-family:inherit;white-space:normal;
+                      display:flex;align-items:flex-start;gap:6px}
   .aprov-bant{font-size:10.5px;color:var(--muted);margin-bottom:8px}
   .aprov-acoes{display:flex;gap:7px;flex-wrap:wrap}
   .funil-ultima{margin-top:6px;font-size:11.5px;color:var(--muted);
