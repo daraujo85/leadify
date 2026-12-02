@@ -89,8 +89,23 @@ def salvar_progresso(p):
 def leads_pendentes(limite=None, incluir_revisar=False, cidade=None,
                     revalidar=False):
     """Leads com Instagram ainda não validados. Nunca devolve duplicata."""
-    res = api("GET", f'/companies?filter=projetoId[eq]:"{PROJECT_ID}"&limit=300')
-    todos = res.get("data", {}).get("companies", [])
+    # Pagina até o fim — o Twenty CRM corta a página em 200 mesmo pedindo
+    # limit maior; sem paginar, leads além do 1º corte ficavam invisíveis
+    # pro validador (bug encontrado 2026-11-30: mineração de Madrid/
+    # Barcelona só processava os 3-4 primeiros leads de cada cidade).
+    todos = []
+    cursor = None
+    for _ in range(50):  # teto de segurança — nunca deve chegar perto disso
+        path = f'/companies?filter=projetoId[eq]:"{PROJECT_ID}"&limit=300'
+        if cursor:
+            path += f"&starting_after={cursor}"
+        res = api("GET", path)
+        pagina = res.get("data", {}).get("companies", [])
+        todos.extend(pagina)
+        page_info = res.get("pageInfo", {})
+        if not page_info.get("hasNextPage"):
+            break
+        cursor = page_info.get("endCursor")
 
     progresso = carregar_progresso()
     ja_feitos = set(progresso.get("concluidos", {}).keys())

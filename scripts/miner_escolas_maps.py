@@ -72,11 +72,16 @@ RE_NOTA = re.compile(r"\b([0-5],\d)\s*\(?([\d.]+)\)?")
 
 
 def parse_tel(texto):
+    """Só aceita celular BR (DDD + 9 dígitos, 9 inicial) — WhatsApp não
+    existe em fixo. Google Maps às vezes só lista o fixo da secretaria;
+    gravar isso em whatsappContato gera disparo que nunca entrega (bug
+    real: 9/200 leads com fixo salvo, 4 falhas confirmadas em 2026-12-01
+    via confirmar_entrega() não achando histórico)."""
     m = RE_TEL.search(texto or "")
     if not m:
         return None
     d = re.sub(r"\D", "", m.group(0))
-    return f"+55{d}" if len(d) in (10, 11) else None
+    return f"+55{d}" if len(d) == 11 and d[2] == "9" else None
 
 
 def parse_nota(texto):

@@ -12,6 +12,40 @@ from pathlib import Path
 
 SECRETS = Path.home() / ".claude/secrets/twenty-crm.env"
 
+# Cidades sul-americanas hispanofalantes (ver scripts/miner_escolas.py
+# CIDADES_HISPANAS — mesma lista, centralizada aqui pra senders/leitores
+# escolherem o idioma da copy sem duplicar a lista). Normalizado (minúsculo,
+# sem acento) pra bater independente de como a cidade vier do CRM.
+CIDADES_HISPANAS = {
+    "bogota", "medellin", "cali", "barranquilla", "cartagena",
+    "lima", "arequipa", "trujillo", "cusco",
+    "montevideo", "montevideu", "punta del este",  # "montevideu" = grafia PT
+    "quito", "guayaquil", "cuenca",
+    "asuncion", "assuncao", "ciudad del este",  # "assuncao" = grafia PT
+    "cordoba", "rosario", "mendoza", "la plata",
+    "la paz", "santa cruz de la sierra", "cochabamba", "sucre",
+    "caracas", "maracaibo", "valencia",
+    "santiago", "valparaiso", "concepcion",
+    "buenos aires",
+    # Espanha (alto poder aquisitivo / maior densidade de escola particular)
+    "madrid", "barcelona", "sevilla", "bilbao", "malaga", "zaragoza",
+    "valencia (espanha)", "san sebastian", "donostia", "palma de mallorca",
+}
+
+
+def _normalizar_cidade(cidade):
+    import re
+    import unicodedata
+    s = unicodedata.normalize("NFKD", (cidade or ""))
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", s.lower()).strip()
+
+
+def eh_cidade_hispana(cidade):
+    """True se a cidade está na lista de praças sul-americanas
+    hispanofalantes conhecidas — usado pra escolher idioma da copy."""
+    return _normalizar_cidade(cidade) in CIDADES_HISPANAS
+
 def load_env():
     out = {}
     if not SECRETS.exists():

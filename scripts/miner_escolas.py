@@ -26,7 +26,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.sync_schools_crm import api, PROJECT_ID, upsert_school
+from scripts.sync_schools_crm import api, PROJECT_ID, upsert_school, eh_cidade_hispana
 
 SEARX = os.environ.get("SEARX_URL", "")
 
@@ -60,13 +60,34 @@ IGNORAR_HANDLE = {
     "instagram", "devsyncoficial",
 }
 
-TERMOS_BUSCA = [
+TERMOS_BUSCA_PT = [
     "colégio particular",
     "escola particular",
     "colégio",
     "escola infantil",
     "centro educacional",
 ]
+
+TERMOS_BUSCA_ES = [
+    "colegio particular",
+    "colegio privado",
+    "escuela privada",
+    "jardín infantil",
+    "centro educativo",
+]
+
+# Compatibilidade: código/testes antigos que importavam TERMOS_BUSCA direto
+# continuam funcionando (lista em português, comportamento inalterado).
+TERMOS_BUSCA = TERMOS_BUSCA_PT
+
+def termos_busca_para(cidade: str) -> list:
+    """Escolhe o conjunto de termos de busca (PT ou ES) pela cidade —
+    fora da lista de cidades hispanas conhecidas (sync_schools_crm.
+    eh_cidade_hispana), assume português (mercado-alvo original do
+    projeto é BR)."""
+    if eh_cidade_hispana(cidade):
+        return TERMOS_BUSCA_ES
+    return TERMOS_BUSCA_PT
 
 # Cidades alvo em ordem de prioridade (Fase 1 e 2 do design doc).
 CIDADES_FASE = {
@@ -90,6 +111,11 @@ def norm(s):
 
 def searx(query, paginas=1):
     """Consulta o SearXNG e devolve a lista de resultados."""
+    if not SEARX:
+        raise RuntimeError(
+            "SEARX_URL não configurada (variável de ambiente ausente/vazia) — "
+            "a mineração não tem pra onde buscar."
+        )
     todos = []
     for p in range(1, paginas + 1):
         params = urllib.parse.urlencode({"q": query, "format": "json", "pageno": p})
@@ -147,12 +173,21 @@ def eh_escola(nome):
         "escola de artes marciais", "escola de capoeira", "escola naval",
         "escola de condutores", "autoescola", "auto escola",
         "escola de samba", "escola bíblica", "escola dominical",
+        # Equivalentes em espanhol do mesmo tipo de falso-positivo.
+        "escuela de danza", "escuela de musica", "escuela de idiomas",
+        "escuela de natacion", "escuela de futbol", "escuela de manejo",
+        "escuela de conductores", "autoescuela", "escuela naval",
+        "escuela dominical", "escuela biblica", "escuela de yoga",
     )
     if any(b in n for b in bloqueados):
         return False
     chaves = ("colegio", "escola", "centro educacional", "instituto", "educandario",
               "externato", "liceu", "ginasio", "ginasio", "curso", "maple bear",
-              "wizard", "sistema educativo")
+              "wizard", "sistema educativo",
+              # Espanhol (hispano-americano): "colegio" já cobre PT/ES, resto
+              # são termos específicos do ES que não existem em "chaves" PT.
+              "escuela", "centro educativo", "jardin infantil", "jardin de infantes",
+              "liceo", "gimnasio")
     return any(k in n for k in chaves)
 
 
@@ -172,14 +207,15 @@ def minerar(cidade, limite, dry_run, paginas=2):
     candidatos = {}
     vistos_bloqueados = set()
 
-    for idx_termo, termo in enumerate(TERMOS_BUSCA, 1):
+    termos = termos_busca_para(cidade)
+    for idx_termo, termo in enumerate(termos, 1):
         query = f"{termo} {cidade} instagram"
         print(f"\n🔎 Buscando: {query}")
         escrever_estado(
             rodando=True, fase="processando",
             etapa=f"Minerando escolas novas em {cidade}",
             lead={"nome": query, "ig": ""},
-            indice=idx_termo, total=len(TERMOS_BUSCA),
+            indice=idx_termo, total=len(termos),
         )
         for r in searx(query, paginas=paginas):
             url = r.get("url", "")
