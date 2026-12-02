@@ -359,9 +359,28 @@ def _enviar_aprovado(company_id, por_id, pend, texto_final, dry_run=False):
                 print(f"   ⚠️ falha ao enviar WhatsApp aprovado: {e}", file=sys.stderr)
 
     elif canal == "instagram":
-        # Instagram não tem como disparar pra handle citado em texto.
-        print("   ℹ️ canal instagram: sem disparo automático (só resposta em thread)",
-              file=sys.stderr)
+        # Responde na thread já existente com o lead (não é "citado em
+        # texto" — é a mesma conversa que o lead já abriu, handle já está
+        # no CRM). send_direct_to_profile reusa o browser-harness/Chrome
+        # dedicado, exige BH_OWNER setado no processo chamador.
+        handle = (novo_contato.get("instagram")
+                 or empresa.get("instagramContato") or "").strip().lstrip("@")
+        if not handle:
+            print("   ⚠️ canal instagram: sem handle do lead no CRM", file=sys.stderr)
+        elif dry_run:
+            print(f"   [DRY-RUN] enviaria DM aprovado para @{handle}")
+            disparados.append("instagram")
+        else:
+            try:
+                import ig_direct_sender as igs
+                res = igs.send_direct_to_profile(handle, texto_final)
+                if res.get("success"):
+                    disparados.append("instagram")
+                else:
+                    print(f"   ⚠️ falha ao enviar DM aprovado: {res.get('status')}",
+                          file=sys.stderr)
+            except Exception as e:
+                print(f"   ⚠️ falha ao enviar DM aprovado: {e}", file=sys.stderr)
 
     return disparados
 
