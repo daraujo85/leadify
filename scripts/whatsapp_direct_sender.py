@@ -254,13 +254,15 @@ def _chamar_wpp_get(path):
 
 def garantir_sessao_ativa(tentativas=3, espera_s=5):
     """
-    Resiliência pedida pelo Diego (2026-11-27): "se tiver off, dá um
-    turnonbot antes pra levantar até ficar inChat, se tiver travado dá um
-    turnoffbot e depois turnonbot e verifica".
+    Resiliência pedida pelo Diego (2026-11-27, ajustada 2026-12-03): "se
+    tiver fora o wpp, só fazer um GET em turnoffbot e depois outro em
+    turnonbot" — tanto pra sessão travada quanto pra sessão desligada
+    (status None/vazio), sempre o par turnoffbot -> turnonbot, nunca só
+    turnonbot sozinho (visto não religar sessão com "cliente não
+    inicializado" no gateway).
 
     - status OK (inChat/isLogged/...) → não faz nada, segue o envio.
-    - status vazio/null (desligado) → chama turnonbot, espera, reconsulta.
-    - status travado (browserClose/notLogged/CLOSED/...) → chama turnoffbot,
+    - qualquer outro status (travado ou desligado) → chama turnoffbot,
       espera, chama turnonbot, espera, reconsulta.
     Tenta algumas vezes antes de desistir. Retorna (ok, status_final).
     """
@@ -269,15 +271,10 @@ def garantir_sessao_ativa(tentativas=3, espera_s=5):
         if status in _STATUS_OK:
             return True, status
 
-        if status in _STATUS_TRAVADO:
-            print(f"  🔁 Sessão WhatsApp travada ({status}) — desligando e religando (tentativa {tentativa}/{tentativas})...")
-            _chamar_wpp_get("turnoffbot")
-            time.sleep(espera_s)
-            _chamar_wpp_get("turnonbot")
-        else:
-            # status None/vazio = desligado de vez, só precisa ligar
-            print(f"  🔌 Sessão WhatsApp desligada (status={status}) — ligando (tentativa {tentativa}/{tentativas})...")
-            _chamar_wpp_get("turnonbot")
+        print(f"  🔁 Sessão WhatsApp fora ({status}) — desligando e religando (tentativa {tentativa}/{tentativas})...")
+        _chamar_wpp_get("turnoffbot")
+        time.sleep(espera_s)
+        _chamar_wpp_get("turnonbot")
 
         time.sleep(espera_s)
 
