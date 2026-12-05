@@ -47,5 +47,8 @@ scripts/.jev/
 # desenvolvimento) — não fazem parte do código distribuível.
 scripts/.bloco-*.txt
 
+# Logs de varredura por cidade (runtime, nunca versionado)
+.varredura-*.log
+
 # Sistema
 .DS_Store
