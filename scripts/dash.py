@@ -773,6 +773,9 @@ let timer = null;
 
 // ── login ─────────────────────────────────────────────────────
 function telaLogin() {
+  // sem sessão não faz sentido continuar pollando (cada tick só daria 401
+  // e re-focaria o campo de login)
+  if (timer) { clearInterval(timer); timer = null; }
   $("#app").hidden = true;
   $("#login").hidden = false;
   $("#codigo").value = "";
@@ -781,6 +784,9 @@ function telaLogin() {
 function telaApp() {
   $("#login").hidden = true;
   $("#app").hidden = false;
+  // o poll de 4s nasce junto com o APP (não só no load): se a sessão expirou
+  // e o usuário logou de novo, o painel volta a atualizar sozinho
+  if (!timer) timer = setInterval(async () => { await carregar(); render(); }, 4000);
 }
 
 async function submeteLogin() {
@@ -1254,6 +1260,37 @@ function funilHtml() {
   `;
 }
 
+// ── foco/cursor sobrevive ao re-render ─────────────────────────
+// O render() reescreve #app.innerHTML INTEIRO a cada poll de 4s. Isso
+// destrói o input em foco: o foco cai no <body> e o cursor (caret) volta
+// pro fim — o usuário digita "Teresópolis" e o texto embaralha/ some no
+// meio da digitação. Snapshot do id+seleção antes do swap e restore no
+// nó recriado logo depois resolve (vale para todos os inputs da tela).
+function focoAtual() {
+  const a = document.activeElement;
+  if (!a || a === document.body) return null;
+  const tag = (a.tagName || "").toUpperCase();
+  if (tag !== "INPUT" && tag !== "TEXTAREA") return null;
+  if (!a.closest("#app")) return null;      // fora do container re-renderizado
+  const id = a.id || "";
+  const dataAdd = a.dataset ? (a.dataset.add || "") : "";
+  if (!id && !dataAdd) return null;
+  let ini = null, fim = null;
+  try { ini = a.selectionStart; fim = a.selectionEnd; } catch {}
+  return { id, dataAdd, ini, fim };
+}
+
+function restauraFoco(f) {
+  if (!f) return;
+  const el = f.id ? document.getElementById(f.id)
+                   : $(`.vocab-add input[data-add="${f.dataAdd}"]`);
+  if (!el) return;
+  try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch {} }
+  if (f.ini !== null && f.fim !== null) {
+    try { el.setSelectionRange(f.ini, f.fim); } catch {}
+  }
+}
+
 function render() {
   if (!D) return;
   try {
@@ -1415,6 +1452,9 @@ function render() {
     </tbody></table>`;
 
   // ── montagem ─────────────────────────────────────────────────
+  // snapshot do foco/cursor ANTES do swap: o innerHTML abaixo destrói o
+  // input em foco (cursor volta pro fim e as teclas digitadas se perdem).
+  const foco = focoAtual();
   $("#app").innerHTML = `
     <header>
       <div class="brand">
@@ -1441,6 +1481,7 @@ function render() {
     ${tabela}
     <p class="rodape">Atualiza a cada 4s · ${fmt(rows.length)} exibido(s)</p>
   `;
+  restauraFoco(foco);
 
   } catch (e) {
     const el = document.getElementById("app");
@@ -1709,8 +1750,6 @@ async function renderizarQR() {
     telaApp();
     render();
   } catch (e) { telaLogin(); }
-  if (timer) clearInterval(timer);
-  timer = setInterval(async () => { await carregar(); render(); }, 4000);
 })();
 """
 
