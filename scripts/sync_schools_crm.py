@@ -192,6 +192,54 @@ def listar_companies(projeto_id=None, filtro_extra=None, max_paginas=25,
     _LISTA_CACHE[chave_cache] = {"em": _t.time(), "companies": companies}
     return companies
 
+# ── elegibilidade de contato ───────────────────────────────────────────────
+# Status que bloqueiam o contato em QUALQUER canal.
+_STATUS_BLOQUEADO = ("CONTATO_FEITO", "RESPONDEU", "DESCARTADO")
+# DM_INDISPONIVEL e' um status do INSTAGRAM (perfil sem DM liberado) gravado
+# no campo COMPARTILHADO statusProspeccao. Ele nao pode impedir o contato
+# por OUTRO canal — bug de 09/12/2026: 3 leads com WhatsApp de celular
+# (Escola Crescer, Colegio Assuncao, Colegio Novo Rumo) nunca foram
+# tentados porque o Instagram tinha marcado DM_INDISPONIVEL.
+_STATUS_SO_INSTAGRAM = ("DM_INDISPONIVEL",)
+
+
+def status_elegivel(status, canal):
+    """True se esse lead ainda pode ser contatado por este canal."""
+    st = (status or "").strip().upper()
+    if st in _STATUS_BLOQUEADO:
+        return False
+    if canal == "instagram" and st in _STATUS_SO_INSTAGRAM:
+        return False
+    return True
+
+
+_CAMPO_CANAL = {"instagram": "instagramContato", "whatsapp": "whatsappContato",
+                 "email": "emailContato"}
+
+
+def listar_companys_elegiveis(canal, projeto_id=None, limite=200):
+    """Empresas que ainda podem ser contatadas pelo canal, prontas pro envio.
+
+    Faz DUAS consultas porque o filtro do CRM nao expressa "vazio OU lista":
+      A) statusProspeccao IN [APROVADO, PENDENTE, NOVO, CONTATO_INDICADO,
+         DM_INDISPONIVEL]  (CONTATO_INDICADO = lead quente, indicado por
+         alguem — tem que ser contatado)
+      B) statusProspeccao IS NULL  (empresa sem status definido)
+    E ainda filtra localmente: o status e' compartilhado entre os canais,
+    entao o filtro do CRM nao sabe o que e' bloqueio de QUAL canal.
+    """
+    campo = _CAMPO_CANAL.get(canal, canal)   # aceita "whatsapp" OU "whatsappContato"
+    canal_norm = next((k for k, v in _CAMPO_CANAL.items() if v == campo), canal)
+    companies = {}
+    for extra in ('statusProspeccao[in]:[APROVADO,PENDENTE,NOVO,CONTATO_INDICADO,DM_INDISPONIVEL]',
+                  'statusProspeccao[is]:NULL'):
+        filtro = f'{extra},{campo}[neq]:""'
+        for c in listar_companies(projeto_id, filtro_extra=filtro, limite=limite):
+            if not status_elegivel(c.get("statusProspeccao"), canal_norm):
+                continue
+            companies[c["id"]] = c
+    return list(companies.values())
+
 def upsert_school(name, cidade, instagram=None, email=None, website=None, obs=None, dry_run=False):
     existing = find_company_by_name(name)
     body = {

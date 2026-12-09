@@ -22,7 +22,7 @@ from email.utils import formataddr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.sync_schools_crm import PROJECT_ID, api, eh_cidade_hispana, listar_companies
+from scripts.sync_schools_crm import PROJECT_ID, api, eh_cidade_hispana, listar_companies, listar_companys_elegiveis, status_elegivel
 
 MAX_DAILY_SENDS = 100
 
@@ -206,14 +206,14 @@ def get_pending_schools(limit=5, st=None):
     # primeiros (limit maior e ignorado) — sem paginar a fila via so os
     # primeiros 200 ids e deixa o resto do funil invisivel (bug de
     # 08/12/2026).
-    # Query ESTREITA: o orcamento do CRM e ~100 registros/min e o custo de
-    # cada request e o `limit` pedido -- varrer as 843 empresas custa ~8,5
-    # minutos de budget e matava a rodada com 429 (bug de 09/12/2026).
-    # Aqui so vem o que interessa: lead elegivel COM o canal deste sender.
-    companies = listar_companies(
-        PROJECT_ID,
-        filtro_extra='statusProspeccao[in]:[APROVADO,PENDENTE,NOVO],%s[neq]:""' % CANAL_CRM,
-    )
+    # Query ESTREITA + ELEGIBILIDADE POR CANAL: o orcamento do CRM e ~100
+    # registros/min e o custo de cada request e o `limit` pedido -- varrer as
+    # 843 empresas custa ~8,5 min de budget e matava a rodada com 429 (bug de
+    # 09/12/2026). Aqui so vem o que interessa: lead elegivel COM o canal
+    # deste sender. O status e' COMPARTILHADO entre os canais, entao o filtro
+    # do CRM nao sabe o que e' bloqueio de qual canal -- por isso a
+    # elegibilidade e' resolvida aqui (status_elegivel).
+    companies = listar_companys_elegiveis(CANAL_CRM, PROJECT_ID)
     ja_enviados = set((st or {}).get("historico", {}).keys())
     pending = []
     for c in companies:
@@ -221,7 +221,12 @@ def get_pending_schools(limit=5, st=None):
         status = c.get("statusProspeccao")
         if c.get("id") in ja_enviados:
             continue
-        if email and (not status or status in ("PENDENTE", "NOVO", "APROVADO")):
+        # elegibilidade POR CANAL: o statusProspeccao e' compartilhado
+        # entre os canais — um status de bloqueio de OUTRO canal nao
+        # pode impedir este (bug de 09/12/2026: 3 leads com WhatsApp de
+        # celular nunca foram tentados porque o Instagram tinha marcado
+        # DM_INDISPONIVEL). CONTATO_INDICADO e lead quente: entra.
+        if email and status_elegivel(status, "email"):
             pending.append(c)
     return pending[:limit]
 

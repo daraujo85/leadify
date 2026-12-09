@@ -38,9 +38,9 @@ sys.path.insert(0, str(AQUI))
 sys.path.insert(0, str(AQUI / "scripts"))
 
 try:
-    from scripts.sync_schools_crm import api, PROJECT_ID, listar_companies
+    from scripts.sync_schools_crm import api, PROJECT_ID, listar_companies, listar_companys_elegiveis
 except ImportError:
-    from sync_schools_crm import api, PROJECT_ID, listar_companies
+    from sync_schools_crm import api, PROJECT_ID, listar_companies, listar_companys_elegiveis
 
 # Arquivos de estado
 STATE_FILE = AQUI / ".fila-contato-estado.json"
@@ -347,7 +347,13 @@ def contar_pendentes() -> Dict[str, int]:
     # e a varredura das 843 empresas custa ~8,5 min de budget (bug de
     # 09/12/2026: o painel e a fila competiam pelo budget e os senders
     # tomavam 429 no meio da rodada).
-    companies = listar_companies(PROJECT_ID)
+    companies = []
+    for canal in ("email", "instagram", "whatsapp"):
+        # elegibilidade POR CANAL: o statusProspeccao e' compartilhado, e um
+        # DM_INDISPONIVEL (artefato do Instagram) nao pode impedir o contato
+        # por WhatsApp/e-mail (bug de 09/12/2026).
+        for c in listar_companys_elegiveis(canal, PROJECT_ID):
+            companies.append(c)
 
     st = carregar_estado()
     contatados = obter_historico_contatados_por_canal(st)

@@ -290,7 +290,8 @@ def test_sender_enxerga_lead_depois_da_primeira_pagina(monkeypatch):
         return [{"id": "além200", "name": "Escola Depois", "whatsappContato": "5522999999999",
                  "statusProspeccao": "APROVADO", "cidade": "Niterói"}]
 
-    monkeypatch.setattr(mod, "listar_companies", _fake_listar)
+    monkeypatch.setattr(mod, "listar_companys_elegiveis",
+                        lambda canal, pid=None, **kw: _fake_listar(pid))
     pend = mod.get_pending_schools(limit=5, st={})
     assert [p["id"] for p in pend] == ["além200"]
 
@@ -421,16 +422,21 @@ def test_contar_pendentes_pagina_o_crm(monkeypatch):
     spec.loader.exec_module(fila)
 
     chamadas = []
-    monkeypatch.setattr(fila, "listar_companies",
-                        lambda pid=None, **kw: chamadas.append(pid) or [
-                            {"id": "a", "statusProspeccao": "APROVADO", "emailContato": "a@b.c"},
-                            {"id": "b", "statusProspeccao": "APROVADO", "instagramContato": "b"},
-                        ])
+
+    def _fake(canal, pid=None, **kw):
+        chamadas.append(canal)
+        if canal == "email":
+            return [{"id": "a", "statusProspeccao": "APROVADO", "emailContato": "a@b.c"}]
+        if canal == "instagram":
+            return [{"id": "b", "statusProspeccao": "APROVADO", "instagramContato": "b"}]
+        return []
+
+    monkeypatch.setattr(fila, "listar_companys_elegiveis", _fake)
     monkeypatch.setattr(fila, "carregar_estado", lambda: {"historico": {}})
     monkeypatch.setattr(fila, "_carregar_historico_externo", lambda p: {})
 
     p = fila.contar_pendentes()
-    assert chamadas, "contar_pendentes não chamou listar_companies"
+    assert sorted(chamadas) == ["email", "instagram", "whatsapp"], f"canais consultados: {chamadas}"
     assert p == {"email": 1, "instagram": 1, "whatsapp": 0}
 
 
@@ -531,6 +537,29 @@ def test_sender_usa_query_estreita_do_canal():
         sys.modules[f"t_{mod}"] = m
         spec.loader.exec_module(m)
         src = (SCRIPTS / f"{mod}.py").read_text(encoding="utf-8")
-        assert "filtro_extra=" in src, f"{mod} não usa query estreita"
-        assert f"%s[neq]" in src and "CANAL_CRM" in src, f"{mod} sem filtro de canal"
+        assert "listar_companys_elegiveis(" in src, f"{mod} não usa a query por canal"
+        assert "status_elegivel(" in src, f"{mod} não filtra elegibilidade por canal"
         assert m.CANAL_CRM == canal, f"{mod}: campo {m.CANAL_CRM} != {canal}"
+
+
+def test_status_elegivel_por_canal():
+    """O statusProspeccao é COMPARTILHADO entre os canais. Um status de
+    bloqueio de um canal não pode impedir o contato por outro — bug de
+    09/12/2026: 3 leads com WhatsApp de celular nunca foram tentados
+    porque o Instagram tinha marcado DM_INDISPONIVEL."""
+    from scripts.sync_schools_crm import status_elegivel
+
+    # bloqueio global
+    for st in ("CONTATO_FEITO", "RESPONDEU", "DESCARTADO"):
+        assert status_elegivel(st, "whatsapp") is False
+        assert status_elegivel(st, "instagram") is False
+    # DM_INDISPONIVEL é do Instagram: bloqueia o Instagram, NÃO o WhatsApp
+    assert status_elegivel("DM_INDISPONIVEL", "instagram") is False
+    assert status_elegivel("DM_INDISPONIVEL", "whatsapp") is True
+    assert status_elegivel("DM_INDISPONIVEL", "email") is True
+    # lead quente (indicado por alguém) tem que entrar
+    assert status_elegivel("CONTATO_INDICADO", "whatsapp") is True
+    assert status_elegivel("CONTATO_INDICADO", "instagram") is True
+    # status vazio/não cadastrado é elegível
+    for st in ("", None, "APROVADO", "PENDENTE", "NOVO"):
+        assert status_elegivel(st, "whatsapp") is True

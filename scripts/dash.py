@@ -585,7 +585,7 @@ def status_contato():
         "execucao": execucao,
         "pendentes": _CONTATO_CACHE["pendentes"],
         "enviados_hoje": {"email": enviados_email, "instagram": enviados_ig, "whatsapp": enviados_wa},
-        "tetos": {"email": 30, "instagram": 15, "whatsapp": fila_contato.MAX_DAILY_WHATSAPP},
+        "tetos": {"email": 30, "instagram": 30, "whatsapp": fila_contato.MAX_DAILY_WHATSAPP},
         "erro": st.get("erro"),
         # progresso do contato (pedido do Diego 08/12/2026): quantos já
         # entramos em contato por qualquer canal e quantos faltam pro
@@ -1427,19 +1427,17 @@ function painelContatoHtml() {
       <div class="contato-envios-topo">
         <h4>${ic("zap")} Envios</h4>
         <span class="contato-envios-total">
-          <b>${fmt(envC.feitos_total || 0)}</b> feitos ·
-          <b class="restam">${fmt(envC.envios_restantes || 0)}</b> restantes
+          <span class="ce-nums"><b>${fmt(envC.feitos_total || 0)}</b><span class="rot">feitos</span></span>
+          <span class="ce-nums"><b class="ce-restam">${fmt(envC.envios_restantes || 0)}</b><span class="rot">restantes</span></span>
         </span>
       </div>
       <div class="contato-envios-canais">
         ${[["email", "E-mail", "mail"], ["instagram", "Instagram", "ig"], ["whatsapp", "WhatsApp", "phone"]].map(([k, rot, ico]) => `
           <div class="ce-canal">
             <span class="ce-nome">${ic(ico)} ${rot}</span>
-            <span class="ce-nums">
-              <b>${fmt(feitosPorCanal[k] || 0)}</b> feitos
-              <span class="ce-bar"><i style="width:${Math.min(100, Math.round(100 * (feitosPorCanal[k] || 0) / Math.max(1, (feitosPorCanal[k] || 0) + (restantePorCanal[k] || 0))))}%"></i></span>
-              <b class="ce-restam">${fmt(restantePorCanal[k] || 0)}</b> restantes
-            </span>
+            <span class="ce-nums"><b>${fmt(feitosPorCanal[k] || 0)}</b><span class="rot">feitos</span></span>
+            <span class="ce-bar"><i style="width:${Math.min(100, Math.round(100 * (feitosPorCanal[k] || 0) / Math.max(1, (feitosPorCanal[k] || 0) + (restantePorCanal[k] || 0))))}%"></i></span>
+            <span class="ce-nums"><b class="ce-restam">${fmt(restantePorCanal[k] || 0)}</b><span class="rot">restantes</span></span>
           </div>`).join("")}
       </div>
       <div class="contato-envios-hoje">
@@ -2539,18 +2537,23 @@ HTML = """<!doctype html>
   .contato-envios-total b{color:var(--cream);font-weight:650;font-size:13.5px}
   .contato-envios-total b.restam{color:var(--verde)}
   .contato-envios-canais{display:flex;flex-direction:column;gap:7px}
-  .ce-canal{display:flex;align-items:center;justify-content:space-between;gap:12px;
-            font-size:11.5px}
+  /* Colunas FIXAS: o layout não se distorce com o valor numérico (3 vs
+     496) — os números ficam sempre na mesma coluna, alinhados à direita. */
+  .ce-canal{display:grid;grid-template-columns:104px 68px minmax(40px,1fr) 80px;
+            align-items:center;gap:10px;font-size:11.5px}
   .ce-nome{display:inline-flex;align-items:center;gap:5px;color:var(--cinza-claro);
-           min-width:104px}
+           white-space:nowrap}
   .ce-nome svg{width:12px;height:12px;color:var(--muted)}
-  .ce-nums{display:inline-flex;align-items:center;gap:8px;color:var(--muted);
-           font-variant-numeric:tabular-nums;flex:1;justify-content:flex-end}
-  .ce-nums b{color:var(--cream);font-weight:650}
+  .ce-nums{display:inline-flex;align-items:baseline;justify-content:flex-end;gap:5px;
+           color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .ce-nums b{color:var(--cream);font-weight:650;min-width:34px;text-align:right}
   .ce-nums b.ce-restam{color:var(--verde)}
-  .ce-bar{flex:1;max-width:150px;height:5px;border-radius:3px;background:#1c1c1c;
-          overflow:hidden;display:inline-block}
+  .ce-nums .rot{font-size:10px;letter-spacing:.03em;opacity:.85}
+  .ce-bar{height:5px;border-radius:3px;background:#1c1c1c;overflow:hidden;
+          display:block}
   .ce-bar i{display:block;height:100%;background:var(--verde);border-radius:3px}
+  .contato-envios-total{display:inline-flex;align-items:baseline;gap:16px;
+                        font-variant-numeric:tabular-nums}
   .contato-envios-hoje{margin-top:10px;font-size:11px;color:var(--muted);
                        border-top:1px solid var(--line);padding-top:8px}
   .contato-envios-hoje b{color:var(--cream);font-weight:650;
