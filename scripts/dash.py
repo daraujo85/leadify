@@ -29,7 +29,7 @@ import secrets
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fila_contato
@@ -161,6 +161,10 @@ def sessao_valida(req):
 
 
 _CRM_CACHE = {"em": 0, "por_id": {}}
+
+# Cidades que falharam no Nominatim (rede/timeout) -> epoch da falha.
+# Seguradas por 10min pra não gastar o teto de geocodificação da chamada.
+_GEOCODE_FALHA = {}
 
 # Varreduras em andamento: (alvo, cidade) -> Popen
 # browser-harness controla UM único Chrome pessoal compartilhado: rodar duas
@@ -313,6 +317,10 @@ _PAIS_CIDADE = {
     "zaragoza": "España", "valencia": "España",
     "lisboa": "Portugal", "porto": "Portugal",
     "cordoba": "Argentina", "córdoba": "Argentina",
+    # cidades fora do mapa BR/pt que o Nominatim desambigua errado sem país
+    "huachipato": "Chile",
+    "andorra la vella": "Andorra",
+    "oyala": "Equatorial Guinea",
 }
 
 def _geocodificar_cidades(cidades):
@@ -327,10 +335,27 @@ def _geocodificar_cidades(cidades):
     """
     cache = carregar(GEOCACHE, {})
     mudou = False
+    # Política de uso do Nominatim: no máximo 1 requisição por segundo. Sem
+    # espera, uma leva de cidades novas tomava 429 e a cidade ficava sem
+    # coordenada silenciosamente.
+    # TETO POR CHAMADA: com a paginação do CRM (fix de 08/12/2026) o painel
+    # passou a ter ~81 cidades, ~20 delas sem coordenada. Resolver todas de
+    # uma vez travava o /api/dados por meio minuto (o painel ficava em
+    # branco). Resolve no máximo MAX_GEOCODIFICAR por chamada — as
+    # restantes entram no poll seguinte (4s).
+    MAX_GEOCODIFICAR = 4
+    feitas = 0
     for cidade in cidades:
         chave = (cidade or "").strip().lower()
         if not chave or chave in cache:
             continue
+        # cidade que já falhou por rede há pouco: não gasta slot do teto
+        # (senão uma cidade com rede ruim trava a fila das outras)
+        if time.time() - _GEOCODE_FALHA.get(chave, 0) < 600:
+            continue
+        if feitas >= MAX_GEOCODIFICAR:
+            break
+        feitas += 1
         try:
             import urllib.request as _ur
             import urllib.parse as _up
@@ -351,11 +376,22 @@ def _geocodificar_cidades(cidades):
                 cache[chave] = [float(res[0]["lat"]), float(res[0]["lon"])]
             else:
                 cache[chave] = None  # não encontrado — não tenta de novo toda hora
+            _GEOCODE_FALHA.pop(chave, None)
             mudou = True
         except Exception:
-            # falha de rede/timeout: não grava no cache (tenta de novo na próxima)
-            pass
+            # falha de rede/timeout: não grava no cache (tenta de novo depois),
+            # mas segura a cidade por 10min pra não travar a fila do teto.
+            _GEOCODE_FALHA[chave] = time.time()
+        time.sleep(1.05)  # política do Nominatim: 1 req/s
     if mudou:
+        # relê antes de gravar: outro processo (o painel + o warm-up) pode ter
+        # geocodificado outra cidade no meio do caminho, e ela seria perdida.
+        try:
+            atual = carregar(GEOCACHE, {})
+            atual.update(cache)
+            cache = atual
+        except Exception:
+            pass
         tmp = GEOCACHE.with_suffix(".tmp")
         tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2))
         tmp.replace(GEOCACHE)
@@ -363,25 +399,50 @@ def _geocodificar_cidades(cidades):
 
 
 def _contatos_crm():
-    """Telefone, site, Instagram e e-mail do CRM. Cache de 60s."""
+    """Telefone, site, Instagram, e-mail e CIDADE do CRM. Cache de 60s.
+
+    PAGINAÇÃO POR CURSOR É OBRIGATÓRIA (bug de 08/12/2026): a API do Twenty
+    devolve no máximo 200 registros por página — `limit=300` é ignorado — e o
+    projeto tem 841 empresas. Sem paginar, só as 200 primeiras vinham com
+    `cidade`: 523 dos 698 leads apareciam sem cidade e ~22 cidades (Recife,
+    Morumbi, São Luís, Salvador, Corumbá, Mindelo, Jaboatão, Quito...) nunca
+    entravam na lista "Densidade por cidade" — o usuário via a escola na
+    tabela e a cidade simplesmente não existia no painel.
+
+    O parâmetro de cursor é `starting_after` (snake_case): `startingAfter` é
+    aceito e silenciosamente IGNORADO pela API, devolvendo sempre a 1ª
+    página (foi exatamente o que mascarou o bug).
+    """
     import time as _t
     if _t.time() - _CRM_CACHE["em"] < 60 and _CRM_CACHE["por_id"]:
         return _CRM_CACHE["por_id"]
     try:
         _sys.path.insert(0, str(AQUI / "scripts"))
         from sync_schools_crm import api, PROJECT_ID
-        res = api("GET", f'/companies?filter=projetoId[eq]:"{PROJECT_ID}"&limit=300')
         por_id = {}
-        for c in res.get("data", {}).get("companies", []):
-            dn = c.get("domainName") or {}
-            site = dn.get("primaryLinkUrl") if isinstance(dn, dict) else None
-            por_id[c["id"]] = {
-                "telefone": c.get("whatsappContato") or "",
-                "site": site or "",
-                "instagram": c.get("instagramContato") or "",
-                "email": c.get("emailContato") or "",
-                "cidade": c.get("cidade") or "",
-            }
+        cursor = None
+        # teto de segurança: 20 páginas × 200 = 4000 empresas
+        for _pagina in range(20):
+            q = {"filter": f'projetoId[eq]:"{PROJECT_ID}"', "limit": 200}
+            if cursor:
+                q["starting_after"] = cursor
+            res = api("GET", "/companies?" + urlencode(q))
+            for c in res.get("data", {}).get("companies", []):
+                dn = c.get("domainName") or {}
+                site = dn.get("primaryLinkUrl") if isinstance(dn, dict) else None
+                por_id[c["id"]] = {
+                    "telefone": c.get("whatsappContato") or "",
+                    "site": site or "",
+                    "instagram": c.get("instagramContato") or "",
+                    "email": c.get("emailContato") or "",
+                    "cidade": c.get("cidade") or "",
+                }
+            pi = res.get("pageInfo") or {}
+            if not pi.get("hasNextPage"):
+                break
+            cursor = pi.get("endCursor")
+            if not cursor:
+                break
         _CRM_CACHE.update({"em": _t.time(), "por_id": por_id})
         return por_id
     except Exception:
@@ -674,11 +735,17 @@ def dados():
 
     # densidade por cidade — só conta leads ALVO (aprovados), pro mapa de calor
     por_cidade = {}
+    # ...e o total de escolas LISTADAS por cidade (qualquer veredito). Sem
+    # isso, uma cidade cujas escolas foram todas descartadas (Quito→FORA,
+    # Huachipato→INCERTO) sumia do painel: o usuário via a escola na tabela
+    # e a cidade não existia em lugar nenhum.
+    por_cidade_listadas = {}
     for l in leads:
-        if l.get("veredito") != "ALVO":
-            continue
         cid = (l.get("cidade") or "").strip()
-        if cid:
+        if not cid:
+            continue
+        por_cidade_listadas[cid] = por_cidade_listadas.get(cid, 0) + 1
+        if l.get("veredito") == "ALVO":
             por_cidade[cid] = por_cidade.get(cid, 0) + 1
 
     # Coordenadas de QUALQUER cidade com leads, geocodificadas sob demanda
@@ -702,6 +769,7 @@ def dados():
         "por_via": por_via,
         "faixas_confianca": faixas,
         "por_cidade": por_cidade,
+        "por_cidade_listadas": por_cidade_listadas,
         "coordenadas_cidades": coordenadas_cidades,
         "contato": status_contato(),
         "funil": status_funil(),
@@ -1039,10 +1107,18 @@ function atualizarMapaCalor() {
   if (!headerEl || !listaEl) return; // card ainda não montado nesta renderização
 
   const dadosCidades = D?.por_cidade || {};
+  const listadas = D?.por_cidade_listadas || {};
   const entradas = Object.entries(dadosCidades).sort((a, b) => b[1] - a[1]);
   const totalGeral = entradas.reduce((acc, cur) => acc + cur[1], 0);
 
-  if (!entradas.length) {
+  // Cidades que TÊM escolas listadas mas NENHUMA aprovada (FORA/INCERTO).
+  // Antes elas sumiam do painel inteiro: o usuário via a escola na tabela e
+  // a cidade não aparecia na lista de cidades (bug de 08/12/2026).
+  const semAprovacao = Object.entries(listadas)
+    .filter(([c]) => !dadosCidades[c])
+    .sort((a, b) => b[1] - a[1]);
+
+  if (!entradas.length && !semAprovacao.length) {
     headerEl.innerHTML = `
       <h3>${ic("pin")} Densidade por cidade</h3>
       <span class="meta-total">0 escolas mapeadas</span>
@@ -1057,13 +1133,13 @@ function atualizarMapaCalor() {
 
   headerEl.innerHTML = `
     <h3>${ic("pin")} Densidade por cidade</h3>
-    <span class="meta-total"><b>${fmt(totalGeral)}</b> escolas aprovadas em <b>${entradas.length}</b> municípios</span>
+    <span class="meta-total"><b>${fmt(totalGeral)}</b> escolas aprovadas em <b>${entradas.length}</b> municípios${semAprovacao.length ? ` · <b>${fmt(semAprovacao.length)}</b> cidade(s) sem aprovação` : ""}</span>
   `;
 
-  const maxQtd = Math.max(1, entradas[0][1]);
+  const maxQtd = Math.max(1, entradas[0]?.[1] || 1);
   const SEGS_TOTAL = 14;
 
-  listaEl.innerHTML = entradas.map(([cidade, qtd], idx) => {
+  const linhas = entradas.map(([cidade, qtd], idx) => {
     const pct = totalGeral ? Math.round((qtd / totalGeral) * 100) : 0;
     const acesos = Math.max(1, Math.round((qtd / maxQtd) * SEGS_TOTAL));
     const isLider = idx === 0;
@@ -1084,6 +1160,20 @@ function atualizarMapaCalor() {
       </div>
     `;
   }).join("");
+
+  // bloco muted no fim da lista: as cidades que só têm escolas descartadas
+  const blocoSemAprovacao = semAprovacao.length ? `
+    <div class="mapa-sem-aprov">
+      <div class="mapa-sem-titulo">Cidades com escolas listadas, ainda sem aprovação</div>
+      <div class="mapa-sem-lista">
+        ${semAprovacao.map(([cidade, qtd]) => `
+          <span class="mapa-sem-chip" title="${esc(capitalizarCidade(cidade))}: ${qtd} escola(s) listada(s), nenhuma aprovada">
+            ${ic("pin")} ${esc(capitalizarCidade(cidade))} <b>${fmt(qtd)}</b>
+          </span>`).join("")}
+      </div>
+    </div>` : "";
+
+  listaEl.innerHTML = linhas + blocoSemAprovacao;
 
   sincronizarMapaLeaflet(dadosCidades, D?.coordenadas_cidades);
 }
@@ -1291,8 +1381,35 @@ function restauraFoco(f) {
   }
 }
 
+// ── scroll sobrevive ao re-render ─────────────────────────────
+// Bug de 08/12/2026: "ao pesquisar o nome da cidade a página fica movendo".
+// O render() reescreve #app.innerHTML INTEIRO a cada poll de 4s e o card do
+// mapa — que fica ACIMA dos campos de entrada — é destruído junto e só
+// reinserido alguns ms depois (replaceChildren). Nesse intervalo a altura
+// do documento acima do input em foco muda pelo tamanho do card; o
+// scroll anchoring do Chrome compensa e joga a viewport pra baixo por essa
+// altura exata (medido: 2184px a cada 4s) — o campo que o usuário está
+// digitando sai da tela. Snapshot do scrollY antes do swap + restore depois
+// resolve (vale pra qualquer scroll da página).
+function restauraScroll(y) {
+  if (y === null || y === undefined) return;
+  const aplica = () => {
+    if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y);
+  };
+  aplica();
+  // o ajuste do scroll anchoring acontece no layout seguinte (assíncrono):
+  // refaz no próximo frame pra não deixar o salto pra trás
+  requestAnimationFrame(aplica);
+}
+
 function render() {
   if (!D) return;
+  // snapshot do SCROLL antes do swap do DOM (ver restauraScroll): o card do
+  // mapa é destruído junto com o #app e reinserido alguns ms depois, o que
+  // muda a altura do documento acima do campo em foco e faz o scroll
+  // anchoring do Chrome pular a viewport. Fica FORA do try porque é usado
+  // depois do catch (escopo de bloco do try não vazaria pra lá).
+  const scrollAntes = window.scrollY;
   try {
   const p = D.placar || {};
   const tot = D.total || 1;
@@ -1504,6 +1621,9 @@ function render() {
     }
     atualizarMapaCalor();
   }
+  // devolve a viewport ao ponto de antes do swap (senão o scroll anchoring
+  // do Chrome joga a tela pra baixo pelo tamanho do card do mapa)
+  restauraScroll(scrollAntes);
 
   // ── eventos ──────────────────────────────────────────────────
   $$("button[data-chip]").forEach(b => b.addEventListener("click", () => { filtro = b.dataset.chip; vocabLocal = null; render(); }));
@@ -2012,17 +2132,24 @@ HTML = """<!doctype html>
 
   /* ==================== mapa de calor por cidade (Leaflet + OSM) ==================== */
   .mapa-calor-card{background:var(--card);border:1px solid var(--line);border-radius:9px;
-                   padding:16px 18px;margin-bottom:18px}
+                   padding:16px 18px;margin-bottom:18px;
+                   /* altura FIXA do miolo do card: antes a altura dependia do
+                      nº de cidades (a lista esticava o grid e o mapa
+                      "crescia" junto), então o card mudava de tamanho a
+                      cada poll — o que fazia a página inteira pular. */
+                   --mapa-h: clamp(280px, 38vh, 520px)}
   .mapa-calor-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
   .mapa-calor-header h3{font-size:11px;font-weight:650;text-transform:uppercase;letter-spacing:.07em;
                         color:var(--muted);display:inline-flex;align-items:center;gap:6px;margin:0}
   .mapa-calor-header .meta-total{font-size:12px;color:var(--cinza-claro);font-variant-numeric:tabular-nums}
   .mapa-calor-header .meta-total b{color:var(--cream);font-weight:650}
-  .mapa-corpo{display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:stretch}
+  /* align-items:start impede o mapa de esticar até a altura da lista
+     (era o que o transformava num palito de 539x2100px). */
+  .mapa-corpo{display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:start}
   .mapa-corpo > *{min-height:0}
 
   .mapa-osm-wrap{background:#0d0d0d;border:1px solid var(--line);border-radius:8px;
-                 aspect-ratio:1/1;overflow:hidden;position:relative;z-index:1;width:stretch}
+                 overflow:hidden;position:relative;z-index:1;width:100%;height:var(--mapa-h)}
   .mapa-leaf-canvas{width:100%;height:100%;background:#0a0a0a}
 
   /* Inverte e escurece o tile OSM padrão (claro) pra combinar com o tema
@@ -2066,11 +2193,13 @@ HTML = """<!doctype html>
 
   @media(max-width:900px){
     .mapa-corpo{grid-template-columns:1fr}
-    .mapa-osm-wrap{aspect-ratio:16/9;min-height:280px}
+    .mapa-osm-wrap{height:auto;aspect-ratio:16/9;min-height:280px}
   }
 
+  /* altura fixa + scroll interno: a lista de cidades não estica mais o
+     card (e o mapa não vira um palito). */
   .mapa-grid{display:grid;grid-template-columns:1fr;gap:9px 18px;align-content:start;
-             height:100%;min-height:0;overflow-y:auto;padding-right:6px;
+             height:var(--mapa-h);min-height:0;overflow-y:auto;padding-right:6px;
              position:relative;z-index:2}
   .mapa-grid::-webkit-scrollbar{width:6px}
   .mapa-grid::-webkit-scrollbar-track{background:transparent}
@@ -2090,6 +2219,18 @@ HTML = """<!doctype html>
                          color:var(--cream);font-variant-numeric:tabular-nums}
   .mapa-item .cidade-pct{min-width:34px;flex:0 0 auto;text-align:right;font-size:11px;
                          color:var(--muted);font-variant-numeric:tabular-nums}
+
+  /* cidades que TÊM escolas listadas mas nenhuma aprovada — antes ficavam
+     invisíveis no painel (bug de 08/12/2026). Bloco muted no fim da lista. */
+  .mapa-sem-aprov{grid-column:1/-1;border-top:1px solid var(--line);margin-top:4px;padding-top:11px}
+  .mapa-sem-titulo{font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
+                   color:var(--muted);margin-bottom:8px}
+  .mapa-sem-lista{display:flex;flex-wrap:wrap;gap:6px}
+  .mapa-sem-chip{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;
+                 color:var(--cinza-claro);background:rgba(250,250,250,.04);
+                 border:1px solid var(--line);border-radius:6px;padding:3px 8px;white-space:nowrap}
+  .mapa-sem-chip svg{width:11px;height:11px;color:var(--muted);flex:0 0 auto}
+  .mapa-sem-chip b{color:var(--cream);font-weight:650;font-variant-numeric:tabular-nums}
   @media(max-width:768px){ .mapa-grid{grid-template-columns:1fr} }
 
   /* ==================== painel de contato (e-mail/instagram/whatsapp) ==================== */
