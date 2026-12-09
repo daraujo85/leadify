@@ -383,3 +383,52 @@ def test_painel_reporta_sessao_ok(monkeypatch):
     st = dash._status_whatsapp()
     assert st["ok"] is True
     assert st["dica"] == ""
+
+
+# ─────────── contador de envios: feitos × restantes ──────────────────────
+
+def test_contar_envios_soma_feitos_e_restantes(monkeypatch):
+    """O painel precisa mostrar quantos ENVIOS já saíram e quantos restam
+    (o contador de contatos não respondia "quanto ainda tem que sair")."""
+    import importlib.util as _il
+    spec = _il.spec_from_file_location("t_fila2", SCRIPTS / "fila_contato.py")
+    fila = _il.module_from_spec(spec)
+    sys.modules["t_fila2"] = fila
+    spec.loader.exec_module(fila)
+
+    monkeypatch.setattr(fila, "carregar_estado", lambda: {
+        "historico": {"c1": {"canal": "email"}, "c2": {"canal": "instagram"},
+                      "c3": {"canal": "whatsapp"}, "c4": {"canal": "email"}}})
+    monkeypatch.setattr(fila, "_carregar_historico_externo", lambda p: {})
+    monkeypatch.setattr(fila, "contar_pendentes",
+                        lambda: {"email": 2, "instagram": 5, "whatsapp": 1})
+
+    env = fila.contar_envios()
+    assert env["feitos_por_canal"] == {"email": 2, "instagram": 1, "whatsapp": 1}
+    assert env["feitos_total"] == 4
+    assert env["contatos_unicos"] == 4
+    assert env["restante_por_canal"] == {"email": 2, "instagram": 5, "whatsapp": 1}
+    assert env["envios_restantes"] == 8
+
+
+def test_contar_pendentes_pagina_o_crm(monkeypatch):
+    """contar_pendentes usava limit=300 (que a API ignora) e via só as 200
+    primeiras empresas — 2/3 do funil ficava fora da contagem."""
+    import importlib.util as _il
+    spec = _il.spec_from_file_location("t_fila3", SCRIPTS / "fila_contato.py")
+    fila = _il.module_from_spec(spec)
+    sys.modules["t_fila3"] = fila
+    spec.loader.exec_module(fila)
+
+    chamadas = []
+    monkeypatch.setattr(fila, "listar_companies",
+                        lambda pid=None, **kw: chamadas.append(pid) or [
+                            {"id": "a", "statusProspeccao": "APROVADO", "emailContato": "a@b.c"},
+                            {"id": "b", "statusProspeccao": "APROVADO", "instagramContato": "b"},
+                        ])
+    monkeypatch.setattr(fila, "carregar_estado", lambda: {"historico": {}})
+    monkeypatch.setattr(fila, "_carregar_historico_externo", lambda p: {})
+
+    p = fila.contar_pendentes()
+    assert chamadas, "contar_pendentes não chamou listar_companies"
+    assert p == {"email": 1, "instagram": 1, "whatsapp": 0}
