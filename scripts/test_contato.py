@@ -242,3 +242,54 @@ def test_cliente_404_sem_json_nao_inicializado_nao_e_afirmado(wpp, monkeypatch):
     monkeypatch.setattr(wpp, "WPP_BASE_URL", "http://x")
     monkeypatch.setattr("urllib.request.urlopen", _urlopen)
     assert wpp._consultar_cliente_wpp() is None
+
+
+# ───────────────── paginação do CRM (mesmo bug do dash, nos senders) ────────
+
+def test_listar_companies_pagina_ate_o_fim(monkeypatch):
+    """A API do Twenty devolve no máximo 200 por página e ignora limit
+    maior — sem percorrer o cursor, a lista para nos 200 primeiros ids e o
+    resto do funil fica invisível (bug de 08/12/2026: a fila do WhatsApp
+    via não achava lead nenhum com 4 elegíveis no CRM)."""
+    from scripts import sync_schools_crm as crm
+
+    paginas = [
+        {"data": {"companies": [{"id": f"a{i}"} for i in range(200)]},
+         "pageInfo": {"hasNextPage": True, "endCursor": "CUR1"}},
+        {"data": {"companies": [{"id": f"b{i}"} for i in range(200)]},
+         "pageInfo": {"hasNextPage": True, "endCursor": "CUR2"}},
+        {"data": {"companies": [{"id": "z0"}]},
+         "pageInfo": {"hasNextPage": False, "endCursor": "CUR3"}},
+    ]
+    chamadas = []
+
+    def _api(method, path, body=None):
+        chamadas.append(path)
+        return paginas[len(chamadas) - 1]
+
+    monkeypatch.setattr(crm, "api", _api)
+    out = crm.listar_companies("PROJ")
+    assert len(out) == 401, f"esperava 401 empresas, veio {len(out)}"
+    # o cursor tem que ser enviado a partir da 2a página
+    assert "starting_after=CUR1" in chamadas[1]
+    assert "starting_after=CUR2" in chamadas[2]
+    assert "starting_after" not in chamadas[0]
+    # e o limit tem que ser o máximo aceito, não 300 (é ignorado)
+    assert "limit=300" not in chamadas[0]
+
+
+def test_sender_enxerga_lead_depois_da_primeira_pagina(monkeypatch):
+    """O sender tem que enxergar um lead que está além dos 200 primeiros."""
+    import importlib.util as _il
+    spec = _il.spec_from_file_location("t_wpp2", SCRIPTS / "whatsapp_direct_sender.py")
+    mod = _il.module_from_spec(spec)
+    sys.modules["t_wpp2"] = mod
+    spec.loader.exec_module(mod)
+
+    def _fake_listar(projeto_id=None, **kw):
+        return [{"id": "além200", "name": "Escola Depois", "whatsappContato": "5522999999999",
+                 "statusProspeccao": "APROVADO", "cidade": "Niterói"}]
+
+    monkeypatch.setattr(mod, "listar_companies", _fake_listar)
+    pend = mod.get_pending_schools(limit=5, st={})
+    assert [p["id"] for p in pend] == ["além200"]

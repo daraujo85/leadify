@@ -14,7 +14,7 @@ from pathlib import Path
 
 # Adiciona o diretório atual ao path para importar sync_schools_crm
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.sync_schools_crm import api, PROJECT_ID, eh_cidade_hispana
+from scripts.sync_schools_crm import PROJECT_ID, api, eh_cidade_hispana, listar_companies
 
 MAX_DAILY_SENDS = int(os.environ.get("IG_MAX_DAILY_SENDS_OVERRIDE") or 30)
 
@@ -135,9 +135,11 @@ def registrar_envio(st, cid, nome, ig):
 def get_pending_schools(limit=5, st=None):
     # Busca escolas do projeto com instagramContato preenchido e sem contato_feito
     # Nota: no Twenty CRM, statusProspeccao pode ser nulo ou string
-    filt = f'projetoId[eq]:"{PROJECT_ID}"'
-    res = api("GET", f"/companies?filter={filt}&limit=300")
-    companies = res.get("data", {}).get("companies", [])
+    # lista PAGINADA: limit=300 na API do Twenty devolve so os 200
+    # primeiros (limit maior e ignorado) — sem paginar a fila via so os
+    # primeiros 200 ids e deixa o resto do funil invisivel (bug de
+    # 08/12/2026).
+    companies = listar_companies(PROJECT_ID)
 
     # nunca reenviar para quem já foi contatado (mesmo que o CRM esteja dessincronizado)
     ja_enviados = set((st or {}).get("historico", {}).keys())

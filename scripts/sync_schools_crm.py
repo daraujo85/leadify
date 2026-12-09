@@ -92,6 +92,41 @@ def find_company_by_name(name):
     rows = res.get("data", {}).get("companies", [])
     return rows[0] if rows else None
 
+
+def listar_companies(projeto_id=None, max_paginas=25):
+    """Lista TODAS as empresas (do projeto, por padrão), paginando por cursor.
+
+    A API do Twenty devolve no máximo 200 registros por página e IGNORA
+    `limit` maior — ou seja, `?limit=300` sempre devolve os mesmos 200
+    primeiros (a ordenação é por id). Sem paginar, a maior parte do funil
+    fica invisível: em 08/12/2026 os 3 senders viam só 200 das 843
+    escolas do projeto, e a fila do WhatsApp "não achava lead nenhum"
+    mesmo com 4 escolas elegíveis no CRM.
+
+    O cursor é `starting_after` (snake_case) — `startingAfter` é aceito e
+    IGNORADO em silêncio pela API, devolvendo sempre a 1ª página (foi o
+    que mascarou o bug).
+    """
+    projeto_id = projeto_id if projeto_id is not None else PROJECT_ID
+    filt = f'projetoId[eq]:"{projeto_id}"' if projeto_id else None
+    companies = []
+    cursor = None
+    for _ in range(max_paginas):
+        q = {"limit": 200}
+        if filt:
+            q["filter"] = filt
+        if cursor:
+            q["starting_after"] = cursor
+        res = api("GET", "/companies?" + urllib.parse.urlencode(q))
+        companies.extend(res.get("data", {}).get("companies", []))
+        pi = res.get("pageInfo") or {}
+        if not pi.get("hasNextPage"):
+            break
+        cursor = pi.get("endCursor")
+        if not cursor:
+            break
+    return companies
+
 def upsert_school(name, cidade, instagram=None, email=None, website=None, obs=None, dry_run=False):
     existing = find_company_by_name(name)
     body = {
