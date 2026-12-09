@@ -39,6 +39,9 @@ from scripts.sync_schools_crm import PROJECT_ID, api, eh_cidade_hispana, listar_
 
 MAX_DAILY_SENDS = 5
 
+# Campo do CRM que este sender usa (query estreita contra o rate limit)
+CANAL_CRM = "whatsappContato"
+
 # Código de saída do sender — contrato com a fila (fila_contato.py).
 # Sem isso a fila não distinguishia "enviou" de "não mandou nada" e
 # marcava o canal como concluído mesmo com 0 envios (bug de 08/12/2026).
@@ -454,7 +457,14 @@ def get_pending_schools(limit=5, st=None):
     # primeiros (limit maior e ignorado) — sem paginar a fila via so os
     # primeiros 200 ids e deixa o resto do funil invisivel (bug de
     # 08/12/2026).
-    companies = listar_companies(PROJECT_ID)
+    # Query ESTREITA: o orcamento do CRM e ~100 registros/min e o custo de
+    # cada request e o `limit` pedido -- varrer as 843 empresas custa ~8,5
+    # minutos de budget e matava a rodada com 429 (bug de 09/12/2026).
+    # Aqui so vem o que interessa: lead elegivel COM o canal deste sender.
+    companies = listar_companies(
+        PROJECT_ID,
+        filtro_extra='statusProspeccao[in]:[APROVADO,PENDENTE,NOVO],%s[neq]:""' % CANAL_CRM,
+    )
     ja_enviados = set((st or {}).get("historico", {}).keys())
     pending = []
     for c in companies:
@@ -589,12 +599,19 @@ def main():
         agora = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
         if entregue:
             registrar_envio(st, cid, nome, whatsapp)
-            api("PATCH", f"/companies/{cid}", {
-                "statusProspeccao": "CONTATO_FEITO",
-                "lastContactAt": agora,
-                "observacoes": f"WhatsApp enviado ({whatsapp}) em {time.strftime('%d/%m/%Y %H:%M')} (instância {WPP_COMPANY_SLUG})",
-            })
-            print(f"  ✅ Twenty CRM atualizado: status=CONTATO_FEITO")
+            try:
+                api("PATCH", f"/companies/{cid}", {
+                    "statusProspeccao": "CONTATO_FEITO",
+                    "lastContactAt": agora,
+                    "observacoes": f"WhatsApp enviado ({whatsapp}) em {time.strftime('%d/%m/%Y %H:%M')} (instância {WPP_COMPANY_SLUG})",
+                })
+                print(f"  ✅ Twenty CRM atualizado: status=CONTATO_FEITO")
+            except Exception as e:
+                # A MENSAGEM JÁ FOI ENTREGUE (confirmada no historico) — falhar
+                # so no registro do CRM nao pode derrubar a rodada nem fazer o
+                # lead ser recontatado (bug de 09/12/2026).
+                print(f"  ⚠️ Mensagem entregue, mas o CRM não atualizou: {str(e)[:120]}")
+                print(f"     (o envio está registrado no histórico local — o lead não será recontatado)")
             print(f"  📊 Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
             ultimo_resultado = {"nome": nome, "ig": whatsapp, "veredito": "ENVIADO", "via": "whatsapp"}
         else:

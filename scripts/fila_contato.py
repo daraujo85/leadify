@@ -340,10 +340,13 @@ def contar_pendentes() -> Dict[str, int]:
     Garante que só conta quem tem o dado do canal preenchido e ainda não foi
     contatado naquele canal nem no histórico geral.
     """
-    # lista PAGINADA: limit=300 na API do Twenty devolve so os 200
-    # primeiros (limit maior e ignorado) — sem paginar, a contagem de
-    # pendentes ignorava 2/3 do funil (bug de 08/12/2026, corrigido nos
-    # senders no PR #7 e aqui).
+    # lista PAGINADA (limit=300 na API do Twenty devolve so os 200
+    # primeiros — limit maior e ignorado; sem paginar a contagem ignorava
+    # 2/3 do funil). O CACHE de 15min do listar_companies evita repetir a
+    # varredura a cada contagem: o orcamento do CRM e ~100 registros/min
+    # e a varredura das 843 empresas custa ~8,5 min de budget (bug de
+    # 09/12/2026: o painel e a fila competiam pelo budget e os senders
+    # tomavam 429 no meio da rodada).
     companies = listar_companies(PROJECT_ID)
 
     st = carregar_estado()

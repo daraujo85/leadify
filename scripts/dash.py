@@ -160,7 +160,7 @@ def sessao_valida(req):
     return False
 
 
-_CRM_CACHE = {"em": 0, "por_id": {}}
+_CRM_CACHE = {"em": 0, "por_id": {}, "scan": False}
 
 # Cidades que falharam no Nominatim (rede/timeout) -> epoch da falha.
 # Seguradas por 10min pra não gastar o teto de geocodificação da chamada.
@@ -398,32 +398,23 @@ def _geocodificar_cidades(cidades):
     return cache
 
 
-def _contatos_crm():
-    """Telefone, site, Instagram, e-mail e CIDADE do CRM. Cache de 60s.
+def _crm_scan_background():
+    """Varre o CRM em SEGUNDO PLANO, uma página por vez.
 
-    PAGINAÇÃO POR CURSOR É OBRIGATÓRIA (bug de 08/12/2026): a API do Twenty
-    devolve no máximo 200 registros por página — `limit=300` é ignorado — e o
-    projeto tem 841 empresas. Sem paginar, só as 200 primeiras vinham com
-    `cidade`: 523 dos 698 leads apareciam sem cidade e ~22 cidades (Recife,
-    Morumbi, São Luís, Salvador, Corumbá, Mindelo, Jaboatão, Quito...) nunca
-    entravam na lista "Densidade por cidade" — o usuário via a escola na
-    tabela e a cidade simplesmente não existia no painel.
-
-    O parâmetro de cursor é `starting_after` (snake_case): `startingAfter` é
-    aceito e silenciosamente IGNORADO pela API, devolvendo sempre a 1ª
-    página (foi exatamente o que mascarou o bug).
+    O orçamento do CRM (Twenty) é ~100 REGISTROS por minuto e o custo de
+    cada request é o `limit` pedido — as 843 empresas do projeto custam
+    ~8,5 minutos de budget. Fazer isso no meio do poll de 4s travava o
+    painel (e o 429 derrubava o scan inteiro). Aqui a varredura roda numa
+    thread, publica o progresso a cada página e nunca bloqueia quem lê.
     """
     import time as _t
-    if _t.time() - _CRM_CACHE["em"] < 60 and _CRM_CACHE["por_id"]:
-        return _CRM_CACHE["por_id"]
     try:
         _sys.path.insert(0, str(AQUI / "scripts"))
         from sync_schools_crm import api, PROJECT_ID
         por_id = {}
         cursor = None
-        # teto de segurança: 20 páginas × 200 = 4000 empresas
-        for _pagina in range(20):
-            q = {"filter": f'projetoId[eq]:"{PROJECT_ID}"', "limit": 200}
+        while True:
+            q = {"filter": f'projetoId[eq]:"{PROJECT_ID}"', "limit": 50}
             if cursor:
                 q["starting_after"] = cursor
             res = api("GET", "/companies?" + urlencode(q))
@@ -439,15 +430,35 @@ def _contatos_crm():
                     "status": c.get("statusProspeccao") or "",
                 }
             pi = res.get("pageInfo") or {}
+            # publica o que já foi lido (o painel vai se preenchendo)
+            _CRM_CACHE["por_id"] = dict(por_id)
+            _CRM_CACHE["em"] = _t.time()
             if not pi.get("hasNextPage"):
                 break
             cursor = pi.get("endCursor")
             if not cursor:
                 break
-        _CRM_CACHE.update({"em": _t.time(), "por_id": por_id})
-        return por_id
-    except Exception:
-        return _CRM_CACHE["por_id"] or {}
+            # ~50 registros por página: dentro do orçamento de 100/min
+            time.sleep(1.2)
+    except Exception as e:
+        print(f"[dash] varredura do CRM parou: {str(e)[:120]}")
+    finally:
+        _CRM_CACHE["scan"] = False
+
+
+def _contatos_crm():
+    """Telefone, site, Instagram, e-mail, CIDADE e status do CRM.
+
+    A varredura completa é cara (o CRM entrega ~100 registros/min) e por
+    isso roda em segundo plano — o poll de 4s nunca espera por ela.
+    """
+    import time as _t
+    if _t.time() - _CRM_CACHE["em"] < 60 and _CRM_CACHE["por_id"]:
+        return _CRM_CACHE["por_id"]
+    if not _CRM_CACHE.get("scan"):
+        _CRM_CACHE["scan"] = True
+        threading.Thread(target=_crm_scan_background, daemon=True).start()
+    return _CRM_CACHE["por_id"]
 
 
 _CONTATO_CACHE = {"em": 0, "pendentes": {"email": 0, "instagram": 0, "whatsapp": 0}}

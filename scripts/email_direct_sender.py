@@ -26,6 +26,9 @@ from scripts.sync_schools_crm import PROJECT_ID, api, eh_cidade_hispana, listar_
 
 MAX_DAILY_SENDS = 100
 
+# Campo do CRM que este sender usa (query estreita contra o rate limit)
+CANAL_CRM = "emailContato"
+
 # Código de saída do sender — contrato com a fila (fila_contato.py).
 # Sem isso a fila não distinguiria "enviou" de "não mandou nada" e
 # marcava o canal como concluído mesmo com 0 envios (bug de 08/12/2026).
@@ -203,7 +206,14 @@ def get_pending_schools(limit=5, st=None):
     # primeiros (limit maior e ignorado) — sem paginar a fila via so os
     # primeiros 200 ids e deixa o resto do funil invisivel (bug de
     # 08/12/2026).
-    companies = listar_companies(PROJECT_ID)
+    # Query ESTREITA: o orcamento do CRM e ~100 registros/min e o custo de
+    # cada request e o `limit` pedido -- varrer as 843 empresas custa ~8,5
+    # minutos de budget e matava a rodada com 429 (bug de 09/12/2026).
+    # Aqui so vem o que interessa: lead elegivel COM o canal deste sender.
+    companies = listar_companies(
+        PROJECT_ID,
+        filtro_extra='statusProspeccao[in]:[APROVADO,PENDENTE,NOVO],%s[neq]:""' % CANAL_CRM,
+    )
     ja_enviados = set((st or {}).get("historico", {}).keys())
     pending = []
     for c in companies:
@@ -303,12 +313,18 @@ def main():
             new_status = "CONTATO_FEITO" if not args.dry_run else "DRY_RUN_OK"
             if not args.dry_run:
                 registrar_envio(st, cid, nome, email)
-                api("PATCH", f"/companies/{cid}", {
-                    "statusProspeccao": new_status,
-                    "lastContactAt": agora,
-                    "observacoes": f"E-mail enviado ({email}) em {time.strftime('%d/%m/%Y %H:%M')}",
-                })
-                print(f"  ✅ Twenty CRM atualizado: status={new_status}")
+                try:
+                    api("PATCH", f"/companies/{cid}", {
+                        "statusProspeccao": new_status,
+                        "lastContactAt": agora,
+                        "observacoes": f"E-mail enviado ({email}) em {time.strftime('%d/%m/%Y %H:%M')}",
+                    })
+                    print(f"  ✅ Twenty CRM atualizado: status={new_status}")
+                except Exception as e:
+                    # O ENVIO JÁ ACONTECEU — falhar só no registro do CRM
+                    # não pode derrubar a rodada (bug de 09/12/2026).
+                    print(f"  ⚠️ Envio feito, mas o CRM não atualizou: {str(e)[:120]}")
+                    print(f"     (o envio está registrado no histórico local — o lead não será recontatado)")
                 print(f"  📊 Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
             else:
                 print("  [DRY-RUN] Manteria status PENDENTE no CRM.")

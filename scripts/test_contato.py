@@ -432,3 +432,105 @@ def test_contar_pendentes_pagina_o_crm(monkeypatch):
     p = fila.contar_pendentes()
     assert chamadas, "contar_pendentes não chamou listar_companies"
     assert p == {"email": 1, "instagram": 1, "whatsapp": 0}
+
+
+# ─────── rate limit do CRM (~100 registros/min) ────────────────────────────
+
+def test_api_retenta_no_429(monkeypatch):
+    """429 do CRM não pode derrubar o sender no meio da rodada (bug de
+    09/12/2026: o DM já tinha saído e o 429 no PATCH matou o processo)."""
+    from scripts import sync_schools_crm as crm
+
+    chamadas = {"n": 0}
+
+    class _Resp:
+        def read(self):
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _urlopen(req, timeout=None):
+        chamadas["n"] += 1
+        if chamadas["n"] == 1:
+            import io
+            import urllib.error
+            raise urllib.error.HTTPError("u", 429, "Too Many Requests", {}, io.BytesIO(b'{"error":"Limit reached (100 tokens per 60000 ms)"}'))
+        return _Resp()
+
+    monkeypatch.setattr(crm.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(crm.time, "sleep", lambda *_: None) if hasattr(crm, "time") else None
+    monkeypatch.setitem(sys.modules, "time", type("T", (), {"sleep": staticmethod(lambda *_: None)}))
+    try:
+        res = crm.api("GET", "/companies?limit=10")
+    finally:
+        monkeypatch.undo()
+    assert chamadas["n"] == 2, f"deveria ter retentado, chamou {chamadas['n']}x"
+    assert res.get("ok") is True
+
+
+def test_listar_companies_cacheia_entre_chamadas(monkeypatch):
+    """A varredura completa custa ~8,5 min do budget do CRM (~100/min).
+    Sem cache, o painel (poll de 4s) comia o budget inteiro e os senders
+    tomavam 429 no meio da rodada."""
+    from scripts import sync_schools_crm as crm
+
+    chamadas = {"n": 0}
+
+    def _api(method, path, body=None, **kw):
+        chamadas["n"] += 1
+        return {"data": {"companies": [{"id": f"c{i}"} for i in range(200)]},
+                "pageInfo": {"hasNextPage": False}}
+
+    monkeypatch.setattr(crm, "api", _api)
+    crm._LISTA_CACHE.pop(("PROJ_TESTE", None), None)
+
+    a = crm.listar_companies("PROJ_TESTE")
+    n_apos_1 = chamadas["n"]
+    b = crm.listar_companies("PROJ_TESTE")
+    assert chamadas["n"] == n_apos_1, "a 2a chamada refez a varredura (cache não funcionou)"
+    assert len(a) == len(b) == 200
+
+
+def test_listar_companies_devolve_cache_stale_no_429(monkeypatch):
+    """Se a varredura tomar 429, devolve a última lista boa em vez de
+    explodir (dado velho > nenhum dado)."""
+    from scripts import sync_schools_crm as crm
+
+    estado = {"n": 0}
+
+    def _api(method, path, body=None, **kw):
+        estado["n"] += 1
+        if estado["n"] == 1:
+            return {"data": {"companies": [{"id": "bom"}]}, "pageInfo": {"hasNextPage": False}}
+        raise RuntimeError("GET /companies -> HTTP 429")
+
+    monkeypatch.setattr(crm, "api", _api)
+    crm._LISTA_CACHE.pop(("PROJ_STALE", None), None)
+    assert len(crm.listar_companies("PROJ_STALE")) == 1
+    # agora forçamos TTL vencido + 429 -> tem que devolver o stale
+    crm._LISTA_CACHE[("PROJ_STALE", None)]["em"] = 0
+    out = crm.listar_companies("PROJ_STALE")
+    assert [c["id"] for c in out] == ["bom"], f"esperava a lista boa, veio {out}"
+
+
+def test_sender_usa_query_estreita_do_canal():
+    """O orçamento do CRM é ~100 registros/min e o custo de cada request é o
+    `limit` pedido. Varrer as 843 empresas a cada rodada matava o sender
+    com 429 (bug de 09/12/2026). Cada sender tem que buscar SÓ os
+    elegíveis COM o canal dele."""
+    import importlib.util as _il
+    for mod, canal in (("whatsapp_direct_sender", "whatsappContato"),
+                       ("email_direct_sender", "emailContato"),
+                       ("ig_direct_sender", "instagramContato")):
+        spec = _il.spec_from_file_location(f"t_{mod}", SCRIPTS / f"{mod}.py")
+        m = _il.module_from_spec(spec)
+        sys.modules[f"t_{mod}"] = m
+        spec.loader.exec_module(m)
+        src = (SCRIPTS / f"{mod}.py").read_text(encoding="utf-8")
+        assert "filtro_extra=" in src, f"{mod} não usa query estreita"
+        assert f"%s[neq]" in src and "CANAL_CRM" in src, f"{mod} sem filtro de canal"
+        assert m.CANAL_CRM == canal, f"{mod}: campo {m.CANAL_CRM} != {canal}"
