@@ -38,9 +38,9 @@ sys.path.insert(0, str(AQUI))
 sys.path.insert(0, str(AQUI / "scripts"))
 
 try:
-    from scripts.sync_schools_crm import api, PROJECT_ID
+    from scripts.sync_schools_crm import api, PROJECT_ID, listar_companies
 except ImportError:
-    from sync_schools_crm import api, PROJECT_ID
+    from sync_schools_crm import api, PROJECT_ID, listar_companies
 
 # Arquivos de estado
 STATE_FILE = AQUI / ".fila-contato-estado.json"
@@ -291,6 +291,48 @@ def obter_historico_contatados_por_canal(st: Optional[Dict[str, Any]] = None) ->
 
 # ── SELEÇÃO E CONTAGEM DE LEADS ──────────────────────────────────────────────
 
+def contar_envios() -> Dict[str, Any]:
+    """Quantos contatos JÁ foram feitos (histórico, por canal) e quantos
+    ainda RESTAM para o primeiro contato.
+
+    O contador do painel (pedido do Diego 09/12/2026) precisa dos dois
+    números: os FEITOS (histórico consolidado dos 3 canais + o estado
+    unificado da fila) e os RESTANTES (pendentes por canal, o que sobra
+    depois do que já saiu).
+
+    "Restantes" é o que a fila realmente tem para enviar agora — não é
+    "total de empresas no CRM menos contatados", porque lead sem canal
+    preenchido (ou já contatado em OUTRO canal) não entra na fila.
+    """
+    st = carregar_estado()
+    hist = obter_historico_contatados_por_canal(st)
+    pend = contar_pendentes()
+
+    feitos_por_canal = {
+        "email": len(hist["email"]),
+        "instagram": len(hist["instagram"]),
+        "whatsapp": len(hist["whatsapp"]),
+    }
+    # total de envios feitos (lead pode ter sido contatado em mais de um
+    # canal — aí conta como 1 contato, não 2)
+    contatos_unicos = len(hist["todos"])
+
+    # o que ainda resta: pendente por canal. Um lead com os 3 canais
+    # preenchidos aparece nos 3 — então o "restante total" é a soma
+    # (são 3 envios possíveis), mas o total de PESSAS a contatar é
+    # distinto; o painel mostra os dois.
+    restante_por_canal = dict(pend)
+    envios_restantes = sum(pend.values())
+
+    return {
+        "feitos_por_canal": feitos_por_canal,
+        "feitos_total": sum(feitos_por_canal.values()),
+        "contatos_unicos": contatos_unicos,
+        "restante_por_canal": restante_por_canal,
+        "envios_restantes": envios_restantes,
+    }
+
+
 def contar_pendentes() -> Dict[str, int]:
     """
     Conta quantos leads com veredito ALVO (statusProspeccao == 'APROVADO' no CRM)
@@ -298,9 +340,11 @@ def contar_pendentes() -> Dict[str, int]:
     Garante que só conta quem tem o dado do canal preenchido e ainda não foi
     contatado naquele canal nem no histórico geral.
     """
-    filt = f'projetoId[eq]:"{PROJECT_ID}"'
-    res = api("GET", f"/companies?filter={filt}&limit=300")
-    companies = res.get("data", {}).get("companies", [])
+    # lista PAGINADA: limit=300 na API do Twenty devolve so os 200
+    # primeiros (limit maior e ignorado) — sem paginar, a contagem de
+    # pendentes ignorava 2/3 do funil (bug de 08/12/2026, corrigido nos
+    # senders no PR #7 e aqui).
+    companies = listar_companies(PROJECT_ID)
 
     st = carregar_estado()
     contatados = obter_historico_contatados_por_canal(st)

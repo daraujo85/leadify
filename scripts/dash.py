@@ -580,6 +580,10 @@ def status_contato():
         # entramos em contato por qualquer canal e quantos faltam pro
         # primeiro contato. Sai do MESMO cache de 60s do _contatos_crm().
         "progresso": _progresso_contato(_contatos_crm()),
+        # contador de ENVIOS: quantos já foram feitos e quantos restam
+        # (pedido do Diego 09/12/2026 — o contador de contatos não mostrava
+        # o que ainda tem para sair)
+        "envios": fila_contato.contar_envios(),
         # sessão do WhatsApp: se estiver fora, o painel avisa em voz alta
         # (pedido do Diego 09/12/2026)
         "whatsapp_sessao": _status_whatsapp(),
@@ -1398,6 +1402,41 @@ function painelContatoHtml() {
       </div>
     </div>`;
 
+  // ── contador de ENVIOS: feitos × restantes ───────────────────────────────
+  // O contador de contatos (acima) responde "quantos leads já foram
+  // contatados"; este responde "quantos ENVIOs já saíram e quantos ainda
+  // têm que sair" — o que a fila realmente tem pela frente, por canal.
+  const envC = c.envios || {};
+  const feitosPorCanal = envC.feitos_por_canal || {};
+  const restantePorCanal = envC.restante_por_canal || {};
+  const rotuloCanal = (k) => (k === "email" ? "E-mail" : k === "instagram" ? "Instagram" : "WhatsApp");
+  const enviosHoje = c.enviados_hoje || {};
+  const enviosHtml = `
+    <div class="contato-envios">
+      <div class="contato-envios-topo">
+        <h4>${ic("zap")} Envios</h4>
+        <span class="contato-envios-total">
+          <b>${fmt(envC.feitos_total || 0)}</b> feitos ·
+          <b class="restam">${fmt(envC.envios_restantes || 0)}</b> restantes
+        </span>
+      </div>
+      <div class="contato-envios-canais">
+        ${[["email", "E-mail", "mail"], ["instagram", "Instagram", "ig"], ["whatsapp", "WhatsApp", "phone"]].map(([k, rot, ico]) => `
+          <div class="ce-canal">
+            <span class="ce-nome">${ic(ico)} ${rot}</span>
+            <span class="ce-nums">
+              <b>${fmt(feitosPorCanal[k] || 0)}</b> feitos
+              <span class="ce-bar"><i style="width:${Math.min(100, Math.round(100 * (feitosPorCanal[k] || 0) / Math.max(1, (feitosPorCanal[k] || 0) + (restantePorCanal[k] || 0))))}%"></i></span>
+              <b class="ce-restam">${fmt(restantePorCanal[k] || 0)}</b> restantes
+            </span>
+          </div>`).join("")}
+      </div>
+      <div class="contato-envios-hoje">
+        Hoje: ${["email", "instagram", "whatsapp"].map(k => `${rotuloCanal(k)} <b>${fmt(enviosHoje[k] || 0)}</b>`).join(" · ")}
+        <span class="hint">(de ${["email", "instagram", "whatsapp"].map(k => `<b>${fmt(tetos[k] || 0)}</b>`).join(" · ")} de teto)</span>
+      </div>
+    </div>`;
+
   // Situação de cada canal na última rodada: ok / bloqueado / com erro.
   // Bug de 08/12/2026: canal que rodou sem contatar ninguém entrava como
   // "concluído" e a falha ficava invisível.
@@ -1427,6 +1466,7 @@ function painelContatoHtml() {
 
       ${wppAvisoHtml}
       ${progressoHtml}
+      ${enviosHtml}
       ${canaisStatusHtml}
 
       <div class="canais-grid canais-grid-3">
@@ -2475,6 +2515,36 @@ HTML = """<!doctype html>
                 background:rgba(251,113,133,.1);border-radius:5px;padding:1px 6px;
                 white-space:nowrap}
   .canal-alerta svg{width:11px;height:11px}
+
+  /* ── contador de ENVIOS: feitos × restantes (09/12/2026) ─────────────── */
+  .contato-envios{background:rgba(250,250,250,.03);border:1px solid var(--line);
+                  border-radius:8px;padding:11px 13px;margin-bottom:12px}
+  .contato-envios-topo{display:flex;align-items:center;justify-content:space-between;
+                       gap:12px;margin-bottom:10px}
+  .contato-envios-topo h4{font-size:10px;font-weight:650;text-transform:uppercase;
+                          letter-spacing:.07em;color:var(--muted);display:inline-flex;
+                          align-items:center;gap:6px;margin:0}
+  .contato-envios-total{font-size:12px;color:var(--cinza-claro);font-variant-numeric:tabular-nums}
+  .contato-envios-total b{color:var(--cream);font-weight:650;font-size:13.5px}
+  .contato-envios-total b.restam{color:var(--verde)}
+  .contato-envios-canais{display:flex;flex-direction:column;gap:7px}
+  .ce-canal{display:flex;align-items:center;justify-content:space-between;gap:12px;
+            font-size:11.5px}
+  .ce-nome{display:inline-flex;align-items:center;gap:5px;color:var(--cinza-claro);
+           min-width:104px}
+  .ce-nome svg{width:12px;height:12px;color:var(--muted)}
+  .ce-nums{display:inline-flex;align-items:center;gap:8px;color:var(--muted);
+           font-variant-numeric:tabular-nums;flex:1;justify-content:flex-end}
+  .ce-nums b{color:var(--cream);font-weight:650}
+  .ce-nums b.ce-restam{color:var(--verde)}
+  .ce-bar{flex:1;max-width:150px;height:5px;border-radius:3px;background:#1c1c1c;
+          overflow:hidden;display:inline-block}
+  .ce-bar i{display:block;height:100%;background:var(--verde);border-radius:3px}
+  .contato-envios-hoje{margin-top:10px;font-size:11px;color:var(--muted);
+                       border-top:1px solid var(--line);padding-top:8px}
+  .contato-envios-hoje b{color:var(--cream);font-weight:650;
+                         font-variant-numeric:tabular-nums}
+  .contato-envios-hoje .hint{margin-left:6px;opacity:.75}
 
   .contato-canais-status{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px}
   .cs-chip{display:inline-flex;align-items:center;gap:5px;font-size:11px;
