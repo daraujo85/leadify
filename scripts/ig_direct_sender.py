@@ -265,8 +265,9 @@ try:
         out["status"] = "PERFIL_INEXISTENTE"
         print(json.dumps(out)); close_tab(); exit(0)
 
-    # 2. seguir (opcional — ausência não é erro)
-    ok, sel, novo = _achar("botao_seguir", SEL, SELECTORS_PATH)
+    # 2. seguir (opcional — ausência não é erro; opcional=True evita chamar IA
+    # e corromper .selectors.json quando já seguimos o perfil)
+    ok, sel, novo = _achar("botao_seguir", SEL, SELECTORS_PATH, timeout_ms=1000, opcional=True)
     if ok:
         _usar("botao_seguir", (ok, sel, novo))
         SEL["botao_seguir"] = sel
@@ -283,18 +284,24 @@ try:
     # (evento "untrusted"). O texto e a posição (dentro do <header> do perfil)
     # SÃO estáveis, então: acha a posição por texto via JS, clica de verdade via
     # CDP (Input.dispatchMouseEvent, evento "trusted" como um clique real).
-    coords_msg = js("""(() => {{
-        const header = document.querySelector('header');
-        if (!header) return null;
-        const alvos = ['enviar mensagem', 'message'];
-        const el = Array.from(header.querySelectorAll('*')).find(e => {{
-            const t = (e.innerText || '').trim().toLowerCase();
-            return alvos.includes(t);
-        }});
-        if (!el) return null;
-        const rect = el.getBoundingClientRect();
-        return {{x: rect.x + rect.width / 2, y: rect.y + rect.height / 2}};
-    }})()""")
+    def _coords_botao_msg():
+        return js("""(() => {{
+            const header = document.querySelector('header');
+            if (!header) return null;
+            const alvos = ['enviar mensagem', 'message'];
+            const cands = Array.from(header.querySelectorAll('*')).filter(e => {{
+                const t = (e.innerText || '').trim().toLowerCase();
+                if (!alvos.includes(t)) return false;
+                const r = e.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            }});
+            if (!cands.length) return null;
+            const el = cands.find(e => e.getAttribute('role') === 'button') || cands[cands.length - 1];
+            const rect = el.getBoundingClientRect();
+            return {{x: rect.x + rect.width / 2, y: rect.y + rect.height / 2}};
+        }})()""")
+
+    coords_msg = _coords_botao_msg()
     if not coords_msg:
         out["status"] = "DM_INDISPONIVEL"
         print(json.dumps(out)); close_tab(); exit(0)
@@ -302,23 +309,49 @@ try:
         x=coords_msg["x"], y=coords_msg["y"], button="left", clickCount=1)
     cdp("Input.dispatchMouseEvent", type="mouseReleased",
         x=coords_msg["x"], y=coords_msg["y"], button="left", clickCount=1)
-    time.sleep(5)  # dá tempo da conversa carregar antes de checar o composer
+    time.sleep(3)  # dá tempo inicial da conversa abrir antes do polling
 
-    # 4. modal de notificações (opcional)
-    ok, sel, novo = _achar("botao_agora_nao", SEL, SELECTORS_PATH)
+    # 4. modal de notificações (opcional — não chama IA quando ausente)
+    ok, sel, novo = _achar("botao_agora_nao", SEL, SELECTORS_PATH, timeout_ms=1000, opcional=True)
     if ok:
         _usar("botao_agora_nao", (ok, sel, novo))
         SEL["botao_agora_nao"] = sel
         if novo: marca_aprendido("botao_agora_nao")
         time.sleep(1)
 
-    # 5. composer (obrigatório)
-    ok, sel, novo = _achar("composer", SEL, SELECTORS_PATH)
+    # 5. composer (obrigatório — com polling de 8s e 2ª tentativa de clique no
+    # botão "Enviar mensagem" para absorver cold-start do bundle Direct no [1/30])
+    ok, sel, novo = _achar("composer", SEL, SELECTORS_PATH, timeout_ms=8000)
+    if not ok:
+        coords_retry = _coords_botao_msg()
+        if coords_retry:
+            cdp("Input.dispatchMouseEvent", type="mousePressed",
+                x=coords_retry["x"], y=coords_retry["y"], button="left", clickCount=1)
+            cdp("Input.dispatchMouseEvent", type="mouseReleased",
+                x=coords_retry["x"], y=coords_retry["y"], button="left", clickCount=1)
+            time.sleep(2)
+            ok, sel, novo = _achar("composer", SEL, SELECTORS_PATH, timeout_ms=8000)
     if not ok or not _usar("composer", (ok, sel, novo)):
         out["status"] = "COMPOSER_NAO_ENCONTRADO"
         print(json.dumps(out)); close_tab(); exit(0)
     SEL["composer"] = sel
     if novo: marca_aprendido("composer")
+
+    # Clica via CDP no composer visível para garantir foco real no editor Lexical
+    coords_comp = js("""(() => {{
+        const sel = %s;
+        for (const e of document.querySelectorAll(sel)) {{
+            const r = e.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) return {{x: r.x + r.width / 2, y: r.y + r.height / 2}};
+        }}
+        return null;
+    }})()""" % json.dumps(sel))
+    if coords_comp:
+        cdp("Input.dispatchMouseEvent", type="mousePressed",
+            x=coords_comp["x"], y=coords_comp["y"], button="left", clickCount=1)
+        cdp("Input.dispatchMouseEvent", type="mouseReleased",
+            x=coords_comp["x"], y=coords_comp["y"], button="left", clickCount=1)
+        time.sleep(0.4)
 
     if dry_run:
         out["success"] = True

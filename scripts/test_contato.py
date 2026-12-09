@@ -563,3 +563,44 @@ def test_status_elegivel_por_canal():
     # status vazio/não cadastrado é elegível
     for st in ("", None, "APROVADO", "PENDENTE", "NOVO"):
         assert status_elegivel(st, "whatsapp") is True
+
+
+def test_selector_healer_ev_usa_queryselectorall_e_polling(tmp_path):
+    """Corrige as 4 causas do COMPOSER_NAO_ENCONTRADO (09/12/2026):
+    1. _ev() usava querySelector (singular) — testava só o 1º <button> da página.
+    2. _achar() ignorava timeout_ms (zero polling no cold-start da 1ª DM).
+    3. Passos opcionais (botao_seguir/botao_agora_nao) chamavam IA quando ausentes.
+    4. _aprender() gravava seletor alucinado no disco ANTES de validar _casa()."""
+    from scripts.selector_healer import BLOCO_BROWSER, TEXTO_ESPERADO
+
+    assert "querySelectorAll(sel)" in BLOCO_BROWSER
+    assert "document.querySelector(sel)" not in BLOCO_BROWSER
+
+    ns = {"json": json, "TEXTO_ESPERADO": {k: list(v) for k, v in TEXTO_ESPERADO.items()}}
+    exec(BLOCO_BROWSER, ns)
+
+    sel_file = tmp_path / "selectors.json"
+    sel_file.write_text('{"composer": "div[role=\\"textbox\\"]"}')
+
+    # 1) Passo opcional ausente NÃO chama _aprender nem altera selectors.json
+    ia_calls = []
+    ns["js"] = lambda script: False
+    ns["_aprender"] = lambda passo, motivo, path_json: (ia_calls.append(passo) or "a[href='#']")
+    ok, _sel, _novo = ns["_achar"]("botao_seguir", {"botao_seguir": "button"}, str(sel_file), timeout_ms=0, opcional=True)
+    assert ok is False
+    assert ia_calls == [], "passo opcional não deve acionar IA quando ausente"
+    assert json.loads(sel_file.read_text()) == {"composer": 'div[role="textbox"]'}
+
+    # 2) Polling em _achar encontra composer que monta no 2º tick sem chamar IA
+    ticks = {"n": 0}
+
+    def _js_delayed(_script):
+        ticks["n"] += 1
+        return ticks["n"] >= 2
+
+    ns["js"] = _js_delayed
+    ok, sel, novo = ns["_achar"]("composer", {"composer": 'div[role="textbox"]'}, str(sel_file), timeout_ms=1500)
+    assert ok is True and novo is False
+    assert ticks["n"] >= 2
+    assert ia_calls == []
+
