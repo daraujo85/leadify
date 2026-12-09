@@ -34,7 +34,7 @@ PADRAO = {
     # passo: (descrição em linguagem natural, seletor CSS inicial)
     "botao_seguir": (
         "botão 'Seguir' (ou 'Follow') no perfil",
-        'button'
+        'button, div[role="button"]'
     ),
     "botao_mensagem": (
         "botão 'Enviar mensagem' (ou 'Message') no perfil",
@@ -42,11 +42,11 @@ PADRAO = {
     ),
     "botao_agora_nao": (
         "botão 'Agora não' (ou 'Not Now') que fecha o modal de notificações",
-        'button'
+        'button, div[role="button"]'
     ),
     "composer": (
         "caixa de digitação da mensagem (contenteditable ou textarea), dentro da conversa aberta",
-        'div[contenteditable="true"], textarea, div[role="textbox"]'
+        'div[contenteditable="true"][role="textbox"], div[contenteditable="true"], textarea, div[role="textbox"]'
     ),
 }
 
@@ -308,21 +308,50 @@ def _aprender(passo, motivo, path_json):
     try:
         if float(d.get("confianca") or 0) < 0.5: return None
     except Exception: return None
-    _seletores[passo]=sel
-    try:
-        open(path_json,"w").write(_j.dumps(_seletores, ensure_ascii=False, indent=2))
-    except Exception: pass
     return sel
 
-def _achar(passo, seletores, path_json, timeout_ms=6000):
-    """Procura o elemento: seletor salvo -> depois IA. Só devolve o seletor
-    que casou, nunca clica. A ação continua no código determinístico."""
+
+def _persistir_seletor(passo, sel, path_json):
+    """Salva o seletor no disco APENAS após confirmar que ele casa no DOM."""
+    import json as _j
+    _seletores = _carregar_seletores(path_json)
+    _seletores[passo] = sel
+    try:
+        open(path_json, "w").write(_j.dumps(_seletores, ensure_ascii=False, indent=2))
+    except Exception:
+        pass
+
+
+_PADRAO_SEL = {
+    "botao_seguir": 'button, div[role="button"]',
+    "botao_mensagem": 'button, div[role="button"]',
+    "botao_agora_nao": 'button, div[role="button"]',
+    "composer": 'div[contenteditable="true"][role="textbox"], div[contenteditable="true"], textarea, div[role="textbox"]',
+}
+
+
+def _achar(passo, seletores, path_json, timeout_ms=6000, opcional=False):
+    """Procura o elemento com polling até timeout_ms: seletor salvo -> padrão -> IA.
+    Passos opcionais (ex: botao_seguir quando já segue, botao_agora_nao quando
+    não há modal) não chamam IA nem sobrescrevem .selectors.json."""
+    import time as _t
     textos = TEXTO_ESPERADO.get(passo)
     sel = seletores.get(passo)
-    if sel and _casa(sel, textos):
-        return True, sel, False
+    sel_padrao = _PADRAO_SEL.get(passo)
+    candidatos = [s for s in (sel, sel_padrao) if s]
+    prazo = _t.time() + max(0.0, (timeout_ms or 0) / 1000.0)
+    while True:
+        for cand in candidatos:
+            if _casa(cand, textos):
+                return True, cand, False
+        if _t.time() >= prazo:
+            break
+        _t.sleep(0.5)
+    if opcional:
+        return False, sel, False
     novo = _aprender(passo, "seletor nao casou", path_json)
     if novo and _casa(novo, textos):
+        _persistir_seletor(passo, novo, path_json)
         return True, novo, True
     return False, sel, False
 
@@ -342,21 +371,22 @@ def _casa(sel, textos):
 
 
 def _ev(sel, corpo_js):
-    """IMPORTANTE: js(expression, target_id) do browser-harness NÃO aceita
-    argumentos — o 2º parâmetro é target_id (pra rodar dentro de um iframe).
-    Versões anteriores passavam um dict ali, achando que injetava {sel, corpo}
-    no JS; na prática o dict virava um target_id inválido, _ev() sempre falhava
-    silenciosamente (try/except) e TODO seletor salvo era descartado, forçando
-    fallback de IA em toda chamada. Correção: embute sel/corpo via
-    JSON.stringify (escapa aspas/quebras com segurança) direto na string JS."""
+    """Itera por TODOS os elementos visíveis que casam com `sel` (querySelectorAll).
+    Antes usava querySelector (singular), que testava só o 1º <button> da página
+    inteira e falhava sempre que havia outro botão antes no DOM."""
     import json as _j
     script = """(() => {
         const sel = %s;
-        let e;
-        try { e = document.querySelector(sel); } catch(err) { return false; }
-        if (!e) return false;
+        let els;
+        try { els = Array.from(document.querySelectorAll(sel)); } catch(err) { return false; }
+        if (!els.length) return false;
         const check = new Function('e', %s);
-        try { return check(e); } catch(err) { return false; }
+        for (const e of els) {
+            const r = e.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            try { if (check(e)) return true; } catch(err) {}
+        }
+        return false;
     })()""" % (_j.dumps(sel), _j.dumps(corpo_js))
     try:
         return js(script)
@@ -371,7 +401,7 @@ def _usar(passo, info):
         return False
     textos = TEXTO_ESPERADO.get(passo)
     foco = passo == "composer"
-    acao = "e.focus(); return true;" if foco else "e.click(); return true;"
+    acao = "e.click(); e.focus(); return true;" if foco else "e.click(); return true;"
     filtro = ""
     if textos:
         filtro = """
