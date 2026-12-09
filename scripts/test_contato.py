@@ -293,3 +293,93 @@ def test_sender_enxerga_lead_depois_da_primeira_pagina(monkeypatch):
     monkeypatch.setattr(mod, "listar_companies", _fake_listar)
     pend = mod.get_pending_schools(limit=5, st={})
     assert [p["id"] for p in pend] == ["além200"]
+
+
+# ─────────────── o JS embutido no dash.py tem que ser JS válido ──────────────
+
+def test_app_js_do_dashboard_e_js_valido():
+    """O dashboard tem o JS embutido numa string Python — um `}` ou backtick
+    faltando quebra a página INTEIRA com "Uncaught SyntaxError" e o painel
+    fica em branco (aconteceu em 09/12/2026 ao editar o painel de contato).
+    node --check pega isso antes de subir."""
+    import re
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node não disponível")
+
+    src = (SCRIPTS / "dash.py").read_text(encoding="utf-8")
+    m = re.search(r'APP_JS = r"""(.*?)"""', src, re.S)
+    assert m, "não achei APP_JS no dash.py"
+    js = m.group(1)
+
+    tmp = SCRIPTS.parent / ".app-js-check.tmp.js"
+    tmp.write_text(js, encoding="utf-8")
+    try:
+        r = subprocess.run([node, "--check", str(tmp)], capture_output=True, text=True)
+    finally:
+        tmp.unlink(missing_ok=True)
+    assert r.returncode == 0, f"JS inválido:\n{r.stderr[:600]}"
+
+
+# ─────────── o painel tem que GRITAR quando o WhatsApp está fora ───────────
+
+def _dash_mod():
+    import importlib.util as _il
+    spec = _il.spec_from_file_location("t_dash", SCRIPTS / "dash.py")
+    mod = _il.module_from_spec(spec)
+    sys.modules["t_dash"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakeWppMod:
+    """Falsifica o módulo do sender (só o que o painel usa)."""
+    _STATUS_OK = ("inChat", "isLogged", "qrReadSuccess", "chatsAvailable")
+    DICA_NAO_INICIALIZADA = "cliente não inicializado (reiniciar worker no host)"
+    DICA_DESLOGADO = "sessão deslogada (precisa QR)"
+    DICA_NAO_VOLTOU = "navegador não voltou (reiniciar worker no host)"
+
+    def __init__(self, status, cliente=True):
+        self.status = status
+        self.cliente = cliente
+
+    def _consultar_status_wpp(self):
+        return self.status
+
+    def _consultar_cliente_wpp(self):
+        return self.cliente
+
+
+def test_painel_reporta_sessao_deslogada(monkeypatch):
+    dash = _dash_mod()
+    monkeypatch.setitem(sys.modules, "whatsapp_direct_sender", _FakeWppMod("notLogged", True))
+    monkeypatch.setattr(dash, "_WPP_CACHE",
+                        {"em": 0, "ok": True, "status": None, "dica": "", "qr_url": ""})
+    st = dash._status_whatsapp()
+    assert st["ok"] is False
+    assert st["status"] == "notLogged"
+    assert "QR" in st["dica"]
+    assert st["qr_url"].endswith("/getQrCodeWpp")
+
+
+def test_painel_reporta_cliente_nao_inicializado(monkeypatch):
+    dash = _dash_mod()
+    monkeypatch.setitem(sys.modules, "whatsapp_direct_sender", _FakeWppMod("browserClose", False))
+    monkeypatch.setattr(dash, "_WPP_CACHE",
+                        {"em": 0, "ok": True, "status": None, "dica": "", "qr_url": ""})
+    st = dash._status_whatsapp()
+    assert st["ok"] is False
+    assert "reiniciar worker" in st["dica"]
+
+
+def test_painel_reporta_sessao_ok(monkeypatch):
+    dash = _dash_mod()
+    monkeypatch.setitem(sys.modules, "whatsapp_direct_sender", _FakeWppMod("inChat", True))
+    monkeypatch.setattr(dash, "_WPP_CACHE",
+                        {"em": 0, "ok": True, "status": None, "dica": "", "qr_url": ""})
+    st = dash._status_whatsapp()
+    assert st["ok"] is True
+    assert st["dica"] == ""
