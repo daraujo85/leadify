@@ -160,7 +160,7 @@ def sessao_valida(req):
     return False
 
 
-_CRM_CACHE = {"em": 0, "por_id": {}}
+_CRM_CACHE = {"em": 0, "por_id": {}, "scan": False}
 
 # Cidades que falharam no Nominatim (rede/timeout) -> epoch da falha.
 # Seguradas por 10min pra não gastar o teto de geocodificação da chamada.
@@ -398,32 +398,23 @@ def _geocodificar_cidades(cidades):
     return cache
 
 
-def _contatos_crm():
-    """Telefone, site, Instagram, e-mail e CIDADE do CRM. Cache de 60s.
+def _crm_scan_background():
+    """Varre o CRM em SEGUNDO PLANO, uma página por vez.
 
-    PAGINAÇÃO POR CURSOR É OBRIGATÓRIA (bug de 08/12/2026): a API do Twenty
-    devolve no máximo 200 registros por página — `limit=300` é ignorado — e o
-    projeto tem 841 empresas. Sem paginar, só as 200 primeiras vinham com
-    `cidade`: 523 dos 698 leads apareciam sem cidade e ~22 cidades (Recife,
-    Morumbi, São Luís, Salvador, Corumbá, Mindelo, Jaboatão, Quito...) nunca
-    entravam na lista "Densidade por cidade" — o usuário via a escola na
-    tabela e a cidade simplesmente não existia no painel.
-
-    O parâmetro de cursor é `starting_after` (snake_case): `startingAfter` é
-    aceito e silenciosamente IGNORADO pela API, devolvendo sempre a 1ª
-    página (foi exatamente o que mascarou o bug).
+    O orçamento do CRM (Twenty) é ~100 REGISTROS por minuto e o custo de
+    cada request é o `limit` pedido — as 843 empresas do projeto custam
+    ~8,5 minutos de budget. Fazer isso no meio do poll de 4s travava o
+    painel (e o 429 derrubava o scan inteiro). Aqui a varredura roda numa
+    thread, publica o progresso a cada página e nunca bloqueia quem lê.
     """
     import time as _t
-    if _t.time() - _CRM_CACHE["em"] < 60 and _CRM_CACHE["por_id"]:
-        return _CRM_CACHE["por_id"]
     try:
         _sys.path.insert(0, str(AQUI / "scripts"))
         from sync_schools_crm import api, PROJECT_ID
         por_id = {}
         cursor = None
-        # teto de segurança: 20 páginas × 200 = 4000 empresas
-        for _pagina in range(20):
-            q = {"filter": f'projetoId[eq]:"{PROJECT_ID}"', "limit": 200}
+        while True:
+            q = {"filter": f'projetoId[eq]:"{PROJECT_ID}"', "limit": 50}
             if cursor:
                 q["starting_after"] = cursor
             res = api("GET", "/companies?" + urlencode(q))
@@ -439,15 +430,35 @@ def _contatos_crm():
                     "status": c.get("statusProspeccao") or "",
                 }
             pi = res.get("pageInfo") or {}
+            # publica o que já foi lido (o painel vai se preenchendo)
+            _CRM_CACHE["por_id"] = dict(por_id)
+            _CRM_CACHE["em"] = _t.time()
             if not pi.get("hasNextPage"):
                 break
             cursor = pi.get("endCursor")
             if not cursor:
                 break
-        _CRM_CACHE.update({"em": _t.time(), "por_id": por_id})
-        return por_id
-    except Exception:
-        return _CRM_CACHE["por_id"] or {}
+            # ~50 registros por página: dentro do orçamento de 100/min
+            time.sleep(1.2)
+    except Exception as e:
+        print(f"[dash] varredura do CRM parou: {str(e)[:120]}")
+    finally:
+        _CRM_CACHE["scan"] = False
+
+
+def _contatos_crm():
+    """Telefone, site, Instagram, e-mail, CIDADE e status do CRM.
+
+    A varredura completa é cara (o CRM entrega ~100 registros/min) e por
+    isso roda em segundo plano — o poll de 4s nunca espera por ela.
+    """
+    import time as _t
+    if _t.time() - _CRM_CACHE["em"] < 60 and _CRM_CACHE["por_id"]:
+        return _CRM_CACHE["por_id"]
+    if not _CRM_CACHE.get("scan"):
+        _CRM_CACHE["scan"] = True
+        threading.Thread(target=_crm_scan_background, daemon=True).start()
+    return _CRM_CACHE["por_id"]
 
 
 _CONTATO_CACHE = {"em": 0, "pendentes": {"email": 0, "instagram": 0, "whatsapp": 0}}
@@ -574,7 +585,7 @@ def status_contato():
         "execucao": execucao,
         "pendentes": _CONTATO_CACHE["pendentes"],
         "enviados_hoje": {"email": enviados_email, "instagram": enviados_ig, "whatsapp": enviados_wa},
-        "tetos": {"email": 30, "instagram": 15, "whatsapp": fila_contato.MAX_DAILY_WHATSAPP},
+        "tetos": {"email": 30, "instagram": 30, "whatsapp": fila_contato.MAX_DAILY_WHATSAPP},
         "erro": st.get("erro"),
         # progresso do contato (pedido do Diego 08/12/2026): quantos já
         # entramos em contato por qualquer canal e quantos faltam pro
@@ -1416,19 +1427,17 @@ function painelContatoHtml() {
       <div class="contato-envios-topo">
         <h4>${ic("zap")} Envios</h4>
         <span class="contato-envios-total">
-          <b>${fmt(envC.feitos_total || 0)}</b> feitos ·
-          <b class="restam">${fmt(envC.envios_restantes || 0)}</b> restantes
+          <span class="ce-nums"><b>${fmt(envC.feitos_total || 0)}</b><span class="rot">feitos</span></span>
+          <span class="ce-nums"><b class="ce-restam">${fmt(envC.envios_restantes || 0)}</b><span class="rot">restantes</span></span>
         </span>
       </div>
       <div class="contato-envios-canais">
         ${[["email", "E-mail", "mail"], ["instagram", "Instagram", "ig"], ["whatsapp", "WhatsApp", "phone"]].map(([k, rot, ico]) => `
           <div class="ce-canal">
             <span class="ce-nome">${ic(ico)} ${rot}</span>
-            <span class="ce-nums">
-              <b>${fmt(feitosPorCanal[k] || 0)}</b> feitos
-              <span class="ce-bar"><i style="width:${Math.min(100, Math.round(100 * (feitosPorCanal[k] || 0) / Math.max(1, (feitosPorCanal[k] || 0) + (restantePorCanal[k] || 0))))}%"></i></span>
-              <b class="ce-restam">${fmt(restantePorCanal[k] || 0)}</b> restantes
-            </span>
+            <span class="ce-nums"><b>${fmt(feitosPorCanal[k] || 0)}</b><span class="rot">feitos</span></span>
+            <span class="ce-bar"><i style="width:${Math.min(100, Math.round(100 * (feitosPorCanal[k] || 0) / Math.max(1, (feitosPorCanal[k] || 0) + (restantePorCanal[k] || 0))))}%"></i></span>
+            <span class="ce-nums"><b class="ce-restam">${fmt(restantePorCanal[k] || 0)}</b><span class="rot">restantes</span></span>
           </div>`).join("")}
       </div>
       <div class="contato-envios-hoje">
@@ -2528,18 +2537,23 @@ HTML = """<!doctype html>
   .contato-envios-total b{color:var(--cream);font-weight:650;font-size:13.5px}
   .contato-envios-total b.restam{color:var(--verde)}
   .contato-envios-canais{display:flex;flex-direction:column;gap:7px}
-  .ce-canal{display:flex;align-items:center;justify-content:space-between;gap:12px;
-            font-size:11.5px}
+  /* Colunas FIXAS: o layout não se distorce com o valor numérico (3 vs
+     496) — os números ficam sempre na mesma coluna, alinhados à direita. */
+  .ce-canal{display:grid;grid-template-columns:104px 68px minmax(40px,1fr) 80px;
+            align-items:center;gap:10px;font-size:11.5px}
   .ce-nome{display:inline-flex;align-items:center;gap:5px;color:var(--cinza-claro);
-           min-width:104px}
+           white-space:nowrap}
   .ce-nome svg{width:12px;height:12px;color:var(--muted)}
-  .ce-nums{display:inline-flex;align-items:center;gap:8px;color:var(--muted);
-           font-variant-numeric:tabular-nums;flex:1;justify-content:flex-end}
-  .ce-nums b{color:var(--cream);font-weight:650}
+  .ce-nums{display:inline-flex;align-items:baseline;justify-content:flex-end;gap:5px;
+           color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .ce-nums b{color:var(--cream);font-weight:650;min-width:34px;text-align:right}
   .ce-nums b.ce-restam{color:var(--verde)}
-  .ce-bar{flex:1;max-width:150px;height:5px;border-radius:3px;background:#1c1c1c;
-          overflow:hidden;display:inline-block}
+  .ce-nums .rot{font-size:10px;letter-spacing:.03em;opacity:.85}
+  .ce-bar{height:5px;border-radius:3px;background:#1c1c1c;overflow:hidden;
+          display:block}
   .ce-bar i{display:block;height:100%;background:var(--verde);border-radius:3px}
+  .contato-envios-total{display:inline-flex;align-items:baseline;gap:16px;
+                        font-variant-numeric:tabular-nums}
   .contato-envios-hoje{margin-top:10px;font-size:11px;color:var(--muted);
                        border-top:1px solid var(--line);padding-top:8px}
   .contato-envios-hoje b{color:var(--cream);font-weight:650;

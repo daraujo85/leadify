@@ -14,9 +14,12 @@ from pathlib import Path
 
 # Adiciona o diretório atual ao path para importar sync_schools_crm
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.sync_schools_crm import PROJECT_ID, api, eh_cidade_hispana, listar_companies
+from scripts.sync_schools_crm import PROJECT_ID, api, eh_cidade_hispana, listar_companies, listar_companys_elegiveis, status_elegivel
 
 MAX_DAILY_SENDS = int(os.environ.get("IG_MAX_DAILY_SENDS_OVERRIDE") or 30)
+
+# Campo do CRM que este sender usa (query estreita contra o rate limit)
+CANAL_CRM = "instagramContato"
 
 # Código de saída do sender — contrato com a fila (fila_contato.py).
 # Sem isso a fila não distinguiria "enviou" de "não mandou nada" e
@@ -139,7 +142,14 @@ def get_pending_schools(limit=5, st=None):
     # primeiros (limit maior e ignorado) — sem paginar a fila via so os
     # primeiros 200 ids e deixa o resto do funil invisivel (bug de
     # 08/12/2026).
-    companies = listar_companies(PROJECT_ID)
+    # Query ESTREITA + ELEGIBILIDADE POR CANAL: o orcamento do CRM e ~100
+    # registros/min e o custo de cada request e o `limit` pedido -- varrer as
+    # 843 empresas custa ~8,5 min de budget e matava a rodada com 429 (bug de
+    # 09/12/2026). Aqui so vem o que interessa: lead elegivel COM o canal
+    # deste sender. O status e' COMPARTILHADO entre os canais, entao o filtro
+    # do CRM nao sabe o que e' bloqueio de qual canal -- por isso a
+    # elegibilidade e' resolvida aqui (status_elegivel).
+    companies = listar_companys_elegiveis(CANAL_CRM, PROJECT_ID)
 
     # nunca reenviar para quem já foi contatado (mesmo que o CRM esteja dessincronizado)
     ja_enviados = set((st or {}).get("historico", {}).keys())
@@ -150,7 +160,12 @@ def get_pending_schools(limit=5, st=None):
         status = c.get("statusProspeccao")
         if c.get("id") in ja_enviados:
             continue
-        if ig and (not status or status in ("PENDENTE", "NOVO", "APROVADO")):
+        # elegibilidade POR CANAL: o statusProspeccao e' compartilhado
+        # entre os canais — um status de bloqueio de OUTRO canal nao
+        # pode impedir este (bug de 09/12/2026: 3 leads com WhatsApp de
+        # celular nunca foram tentados porque o Instagram tinha marcado
+        # DM_INDISPONIVEL). CONTATO_INDICADO e lead quente: entra.
+        if ig and status_elegivel(status, "instagram"):
             pending.append(c)
     return pending[:limit]
 
@@ -412,12 +427,20 @@ def main():
                 # registra ANTES do CRM: se o CRM falhar, o teto continua valendo
                 registrar_envio(st, cid, nome, ig)
                 # Atualiza Twenty CRM
-                api("PATCH", f"/companies/{cid}", {
-                    "statusProspeccao": new_status,
-                    "lastContactAt": agora,
-                    "observacoes": f"Direct enviado via Instagram (@{ig}) em {time.strftime('%d/%m/%Y %H:%M')}"
-                })
-                print(f"  ✅ Twenty CRM atualizado: status={new_status}")
+                try:
+                    api("PATCH", f"/companies/{cid}", {
+                        "statusProspeccao": new_status,
+                        "lastContactAt": agora,
+                        "observacoes": f"Direct enviado via Instagram (@{ig}) em {time.strftime('%d/%m/%Y %H:%M')}"
+                    })
+                    print(f"  ✅ Twenty CRM atualizado: status={new_status}")
+                except Exception as e:
+                    # O ENVIO JÁ ACONTECEU (o lead foi contatado) — falhar
+                    # só no registro do CRM não pode derrubar a rodada nem
+                    # marcar o lead como não-contatado (bug de 09/12/2026:
+                    # um 429 no PATCH matou o sender no meio da rodada).
+                    print(f"  ⚠️ Envio feito, mas o CRM não atualizou: {str(e)[:120]}")
+                    print(f"     (o envio está registrado no histórico local — o lead não será recontatado)")
                 print(f"  📊 Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
             else:
                 print(f"  [DRY-RUN] Manteria status PENDENTE no CRM.")

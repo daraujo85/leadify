@@ -38,9 +38,9 @@ sys.path.insert(0, str(AQUI))
 sys.path.insert(0, str(AQUI / "scripts"))
 
 try:
-    from scripts.sync_schools_crm import api, PROJECT_ID, listar_companies
+    from scripts.sync_schools_crm import api, PROJECT_ID, listar_companies, listar_companys_elegiveis
 except ImportError:
-    from sync_schools_crm import api, PROJECT_ID, listar_companies
+    from sync_schools_crm import api, PROJECT_ID, listar_companies, listar_companys_elegiveis
 
 # Arquivos de estado
 STATE_FILE = AQUI / ".fila-contato-estado.json"
@@ -340,11 +340,20 @@ def contar_pendentes() -> Dict[str, int]:
     Garante que só conta quem tem o dado do canal preenchido e ainda não foi
     contatado naquele canal nem no histórico geral.
     """
-    # lista PAGINADA: limit=300 na API do Twenty devolve so os 200
-    # primeiros (limit maior e ignorado) — sem paginar, a contagem de
-    # pendentes ignorava 2/3 do funil (bug de 08/12/2026, corrigido nos
-    # senders no PR #7 e aqui).
-    companies = listar_companies(PROJECT_ID)
+    # lista PAGINADA (limit=300 na API do Twenty devolve so os 200
+    # primeiros — limit maior e ignorado; sem paginar a contagem ignorava
+    # 2/3 do funil). O CACHE de 15min do listar_companies evita repetir a
+    # varredura a cada contagem: o orcamento do CRM e ~100 registros/min
+    # e a varredura das 843 empresas custa ~8,5 min de budget (bug de
+    # 09/12/2026: o painel e a fila competiam pelo budget e os senders
+    # tomavam 429 no meio da rodada).
+    companies = []
+    for canal in ("email", "instagram", "whatsapp"):
+        # elegibilidade POR CANAL: o statusProspeccao e' compartilhado, e um
+        # DM_INDISPONIVEL (artefato do Instagram) nao pode impedir o contato
+        # por WhatsApp/e-mail (bug de 09/12/2026).
+        for c in listar_companys_elegiveis(canal, PROJECT_ID):
+            companies.append(c)
 
     st = carregar_estado()
     contatados = obter_historico_contatados_por_canal(st)
