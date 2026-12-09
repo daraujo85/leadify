@@ -22,7 +22,7 @@ from email.utils import formataddr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.sync_schools_crm import api, PROJECT_ID, eh_cidade_hispana
+from scripts.sync_schools_crm import PROJECT_ID, api, eh_cidade_hispana, listar_companies
 
 MAX_DAILY_SENDS = 100
 
@@ -199,9 +199,11 @@ def enviar_email(destino, assunto, corpo, dry_run=False):
 
 
 def get_pending_schools(limit=5, st=None):
-    filt = f'projetoId[eq]:"{PROJECT_ID}"'
-    res = api("GET", f"/companies?filter={filt}&limit=300")
-    companies = res.get("data", {}).get("companies", [])
+    # lista PAGINADA: limit=300 na API do Twenty devolve so os 200
+    # primeiros (limit maior e ignorado) — sem paginar a fila via so os
+    # primeiros 200 ids e deixa o resto do funil invisivel (bug de
+    # 08/12/2026).
+    companies = listar_companies(PROJECT_ID)
     ja_enviados = set((st or {}).get("historico", {}).keys())
     pending = []
     for c in companies:
