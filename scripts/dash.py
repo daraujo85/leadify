@@ -436,6 +436,7 @@ def _contatos_crm():
                     "instagram": c.get("instagramContato") or "",
                     "email": c.get("emailContato") or "",
                     "cidade": c.get("cidade") or "",
+                    "status": c.get("statusProspeccao") or "",
                 }
             pi = res.get("pageInfo") or {}
             if not pi.get("hasNextPage"):
@@ -450,6 +451,53 @@ def _contatos_crm():
 
 
 _CONTATO_CACHE = {"em": 0, "pendentes": {"email": 0, "instagram": 0, "whatsapp": 0}}
+
+# Status do CRM que significa "já entramos em contato com esse lead".
+# CONTATO_FEITO é gravado pelo sender depois de CONFIRMAR a entrega;
+# RESPONDEU é o lead que respondeu depois disso.
+_STATUS_CONTATADO = ("CONTATO_FEITO", "RESPONDEU")
+# Status em que o lead ainda NÃO foi contatado e é alcançável pela fila
+# de prospecção — mesma lista que os senders usam (_STATUS_ELEGIVEL).
+_STATUS_AGUARDA_1o_CONTATO = ("", "PENDENTE", "NOVO", "APROVADO")
+
+
+def _progresso_contato(por_id):
+    """Quantos leads já entramos em contato (por qualquer canal) e quantos
+    ainda faltam para o PRIMEIRO contato.
+
+    Fonte: statusProspeccao no CRM (é o sender que grava CONTATO_FEITO
+    depois de confirmar a entrega). Reaproveita o MESMO cache de 60s da
+    _contatos_crm() — o painel pede /api/dados a cada 4s, então não pode
+    bater no CRM a cada poll.
+    """
+    ja = 0
+    aguardam = 0
+    com_canal = 0
+    por_canal = {"email": 0, "instagram": 0, "whatsapp": 0}
+    for c in (por_id or {}).values():
+        status = (c.get("status") or "").strip().upper()
+        canais = []
+        if (c.get("telefone") or "").strip():
+            canais.append("whatsapp")
+        if (c.get("email") or "").strip():
+            canais.append("email")
+        if (c.get("instagram") or "").strip():
+            canais.append("instagram")
+        for k in canais:
+            por_canal[k] += 1
+        if not canais:
+            continue
+        com_canal += 1
+        if status in _STATUS_CONTATADO:
+            ja += 1
+        elif status in _STATUS_AGUARDA_1o_CONTATO:
+            aguardam += 1
+    return {
+        "ja_contatados": ja,
+        "falta_primeiro_contato": aguardam,
+        "total_com_canal": com_canal,
+        "por_canal": por_canal,
+    }
 
 
 def status_contato():
@@ -490,6 +538,15 @@ def status_contato():
         "enviados_hoje": {"email": enviados_email, "instagram": enviados_ig, "whatsapp": enviados_wa},
         "tetos": {"email": 30, "instagram": 15, "whatsapp": fila_contato.MAX_DAILY_WHATSAPP},
         "erro": st.get("erro"),
+        # progresso do contato (pedido do Diego 08/12/2026): quantos já
+        # entramos em contato por qualquer canal e quantos faltam pro
+        # primeiro contato. Sai do MESMO cache de 60s do _contatos_crm().
+        "progresso": _progresso_contato(_contatos_crm()),
+        # canais que rodaram sem conseguir contatar ninguém (bug de
+        # 08/12/2026: antes entravam como "concluídos")
+        "canais_concluidos": st.get("canais_concluidos") or [],
+        "canais_bloqueados": st.get("canais_bloqueados") or {},
+        "canais_com_erro": st.get("canais_com_erro") or {},
     }
 
 
@@ -1251,12 +1308,60 @@ function painelContatoHtml() {
 
   const algumSelecionado = contatoCanaisSel.email || contatoCanaisSel.instagram || contatoCanaisSel.whatsapp;
 
+  // ── progresso do contato (pedido do Diego 08/12/2026) ──────────────────
+  // "quantos já entramos em contato por qualquer canal" e "quantos ainda
+  // faltam pra entrar em contato pela primeira vez".
+  const prog = c.progresso || {};
+  const pcCanal = prog.por_canal || {};
+  const progressoHtml = `
+    <div class="contato-progresso">
+      <div class="contato-progresso-stats">
+        <div class="cp-stat" title="Leads que já receberam contato (e-mail, Instagram ou WhatsApp)">
+          <b>${fmt(prog.ja_contatados || 0)}</b><span>já contatados</span>
+        </div>
+        <div class="cp-stat destaque" title="Leads com canal de contato que ainda NUNCA foram contatados">
+          <b>${fmt(prog.falta_primeiro_contato || 0)}</b><span>falta 1º contato</span>
+        </div>
+        <div class="cp-stat" title="Leads que têm pelo menos um canal de contato cadastrado">
+          <b>${fmt(prog.total_com_canal || 0)}</b><span>com canal</span>
+        </div>
+      </div>
+      <div class="contato-progresso-canais">
+        <span title="Leads com WhatsApp cadastrado">${ic("phone")} WhatsApp <b>${fmt(pcCanal.whatsapp || 0)}</b></span>
+        <span title="Leads com e-mail cadastrado">${ic("mail")} E-mail <b>${fmt(pcCanal.email || 0)}</b></span>
+        <span title="Leads com Instagram cadastrado">${ic("ig")} Instagram <b>${fmt(pcCanal.instagram || 0)}</b></span>
+      </div>
+    </div>`;
+
+  // Situação de cada canal na última rodada: ok / bloqueado / com erro.
+  // Bug de 08/12/2026: canal que rodou sem contatar ninguém entrava como
+  // "concluído" e a falha ficava invisível.
+  const canaisStatusHtml = (() => {
+    const ok = c.canais_concluidos || [];
+    const bloq = c.canais_bloqueados || {};
+    const err = c.canais_com_erro || {};
+    const partes = [];
+    if (ok.length) {
+      partes.push(`<span class="cs-chip ok" title="Rodaram sem erro">${ic("check")} ${esc(ok.join(", "))}</span>`);
+    }
+    for (const [canal, motivo] of Object.entries(bloq)) {
+      partes.push(`<span class="cs-chip bloq" title="${esc(motivo)}">${ic("help")} ${esc(canal)}: ${esc(String(motivo).slice(0, 90))}</span>`);
+    }
+    for (const [canal, motivo] of Object.entries(err)) {
+      partes.push(`<span class="cs-chip err" title="${esc(motivo)}">${ic("x")} ${esc(canal)}: ${esc(String(motivo).slice(0, 90))}</span>`);
+    }
+    return partes.length ? `<div class="contato-canais-status">${partes.join("")}</div>` : "";
+  })();
+
   return `
     <div class="contato-painel">
       <div class="contato-topo">
         <h3>${ic("zap")} Iniciar contato</h3>
         ${statusRodandoHtml}
       </div>
+
+      ${progressoHtml}
+      ${canaisStatusHtml}
 
       <div class="canais-grid canais-grid-3">
         ${canalBox("email", "mail", "E-mail", "chk-contato-email")}
@@ -2243,6 +2348,37 @@ HTML = """<!doctype html>
                        border:1px solid rgba(52,211,153,.25);border-radius:7px;padding:5px 10px;
                        font-size:12px;color:var(--verde)}
   .contato-status-live .dot.live{background:var(--verde)}
+
+  /* ── progresso do contato (08/12/2026) ───────────────────────────────
+     "quantos já entramos em contato por qualquer canal" + "quantos
+     faltam pro primeiro contato". */
+  .contato-progresso{background:rgba(250,250,250,.03);border:1px solid var(--line);
+                     border-radius:8px;padding:11px 13px;margin-bottom:10px}
+  .contato-progresso-stats{display:flex;gap:20px;flex-wrap:wrap}
+  .cp-stat{display:flex;flex-direction:column;gap:3px;line-height:1.1}
+  .cp-stat b{font-size:21px;font-weight:650;color:var(--cream);
+             font-variant-numeric:tabular-nums}
+  .cp-stat span{font-size:10px;font-weight:600;text-transform:uppercase;
+                letter-spacing:.06em;color:var(--muted)}
+  .cp-stat.destaque b{color:var(--verde)}
+  .contato-progresso-canais{display:flex;gap:15px;flex-wrap:wrap;margin-top:10px;
+                             font-size:11.5px;color:var(--cinza-claro)}
+  .contato-progresso-canais span{display:inline-flex;align-items:center;gap:5px}
+  .contato-progresso-canais svg{width:12px;height:12px;color:var(--muted)}
+  .contato-progresso-canais b{color:var(--cream);font-weight:650;
+                               font-variant-numeric:tabular-nums}
+  /* situação de cada canal na última rodada */
+  .contato-canais-status{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px}
+  .cs-chip{display:inline-flex;align-items:center;gap:5px;font-size:11px;
+           padding:3px 8px;border-radius:6px;border:1px solid var(--line);
+           color:var(--cinza-claro);background:rgba(250,250,250,.04);max-width:100%}
+  .cs-chip svg{width:11px;height:11px;flex:0 0 auto}
+  .cs-chip.ok{color:var(--verde)}
+  .cs-chip.ok svg{color:var(--verde)}
+  .cs-chip.bloq{color:var(--ambar)}
+  .cs-chip.bloq svg{color:var(--ambar)}
+  .cs-chip.err{color:var(--vermelho)}
+  .cs-chip.err svg{color:var(--vermelho)}
 
   /* Bloco detalhado de execução ao vivo (qual escola, etapa, progresso) —
      substitui o status inline curto quando há detalhe disponível. */
