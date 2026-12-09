@@ -448,9 +448,16 @@ def main():
         else:
             if res.get("status") in ("DM_INDISPONIVEL", "PERFIL_INEXISTENTE"):
                 if not args.dry_run:
-                    api("PATCH", f"/companies/{cid}", {
-                        "statusProspeccao": res["status"]
-                    })
+                    try:
+                        api("PATCH", f"/companies/{cid}", {
+                            "statusProspeccao": res["status"]
+                        })
+                    except Exception as e:
+                        # CRM fora do ar (5xx/530/tunel caiu) nao pode
+                        # matar o sender no meio da rodada (bug de
+                        # 09/12/2026: o PATCH do DM_INDISPONIVEL era o
+                        # unico desprotegido e derrubou a rodada).
+                        print(f"  ⚠️ Não conseguiu marcar {res['status']} no CRM: {str(e)[:100]}")
                 print(f"  ⚠️ Marcado como {res['status']} no CRM.")
             ultimo_resultado = {"nome": nome, "ig": ig, "veredito": res.get("status") or "FALHOU", "via": "instagram"}
 
