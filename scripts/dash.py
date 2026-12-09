@@ -452,6 +452,44 @@ def _contatos_crm():
 
 _CONTATO_CACHE = {"em": 0, "pendentes": {"email": 0, "instagram": 0, "whatsapp": 0}}
 
+# ── sessão do WhatsApp (instância devsync) pro painel ─────────────────────
+# Se a sessão estiver fora, o painel tem que GRITAR isso — antes era só um
+# "concluído" no estado e nada mais (o WhatsApp ficou 12 dias sem enviar
+# nada e o painel dizia que tinha dado certo).
+#
+# Cache de 60s: a API do WPP limita getStatus a 100 req/min e o painel faz
+# poll a cada 4s. Reusa as funções do sender, que já distinguem "cliente
+# não inicializado" (precisa restart no host) de "deslogado" (precisa QR).
+_WPP_CACHE = {"em": 0, "ok": True, "status": None, "dica": "", "qr_url": ""}
+
+
+def _status_whatsapp():
+    """Estado da sess��o do WhatsApp pro painel (ok, status, dica, url do QR)."""
+    import time as _t
+    if _t.time() - _WPP_CACHE["em"] < 60:
+        return _WPP_CACHE
+    _WPP_CACHE["em"] = _t.time()
+    slug = os.environ.get("WPP_COMPANY_SLUG", "") or "devsync"
+    qr_url = f"https://wpp.boletoazap.dev.br/{slug}/getQrCodeWpp"
+    try:
+        import whatsapp_direct_sender as _wpp
+        status = _wpp._consultar_status_wpp()
+        ok = status in _wpp._STATUS_OK
+        dica = ""
+        if not ok:
+            if _wpp._consultar_cliente_wpp() is False:
+                dica = _wpp.DICA_NAO_INICIALIZADA
+            elif status == "notLogged":
+                dica = _wpp.DICA_DESLOGADO
+            else:
+                dica = _wpp.DICA_NAO_VOLTOU
+        _WPP_CACHE.update({"ok": ok, "status": status, "dica": dica, "qr_url": qr_url})
+    except Exception as e:
+        _WPP_CACHE.update({"ok": False, "status": None,
+                           "dica": f"não deu pra consultar a sessão do WhatsApp: {e}"[:180],
+                           "qr_url": qr_url})
+    return _WPP_CACHE
+
 # Status do CRM que significa "já entramos em contato com esse lead".
 # CONTATO_FEITO é gravado pelo sender depois de CONFIRMAR a entrega;
 # RESPONDEU é o lead que respondeu depois disso.
@@ -542,6 +580,9 @@ def status_contato():
         # entramos em contato por qualquer canal e quantos faltam pro
         # primeiro contato. Sai do MESMO cache de 60s do _contatos_crm().
         "progresso": _progresso_contato(_contatos_crm()),
+        # sessão do WhatsApp: se estiver fora, o painel avisa em voz alta
+        # (pedido do Diego 09/12/2026)
+        "whatsapp_sessao": _status_whatsapp(),
         # canais que rodaram sem conseguir contatar ninguém (bug de
         # 08/12/2026: antes entravam como "concluídos")
         "canais_concluidos": st.get("canais_concluidos") or [],
@@ -1289,7 +1330,13 @@ function painelContatoHtml() {
     <div class="contato-aviso-erro">${ic("help")} ${esc(c.erro)}</div>
   ` : "");
 
-  const canalBox = (chave, icone, rotulo, chk) => `
+  const canalBox = (chave, icone, rotulo, chk) => {
+    // canal do WhatsApp com a sessão fora: marca na hora (não dá pra
+    // descobrir o problema só depois de mandar enviar)
+    const alertaWpp = (chave === "whatsapp" && !wppOk)
+      ? `<span class="canal-alerta" title="${esc(wppSess.dica || "sessão fora do ar")}">${ic("help")} sessão fora do ar</span>`
+      : "";
+    return `
     <div class="canal-box ${contatoCanaisSel[chave] ? 'ativo' : ''}">
       <div class="canal-info">
         <label class="canal-toggle-label">
@@ -1299,14 +1346,32 @@ function painelContatoHtml() {
         <span class="canal-stats">
           <b>${fmt(pend[chave])}</b> pendentes · <b>${fmt(env[chave])}/${fmt(tetos[chave])}</b> hoje
         </span>
+        ${alertaWpp}
       </div>
       <div class="canal-limite-wrap">
         <label>Teto do dia</label>
         <span class="canal-teto-fixo" title="Sempre envia até completar o teto diário — não é por rodada.">${fmt(tetos[chave])}</span>
       </div>
     </div>`;
+  }
 
   const algumSelecionado = contatoCanaisSel.email || contatoCanaisSel.instagram || contatoCanaisSel.whatsapp;
+
+  // ── sessão do WhatsApp: se estiver fora, tem que ser OBVIO ────────────
+  // Pedido do Diego 09/12/2026: "se o wpp tiver com problema isso precisa
+  // ficar evidente". Antes o painel só mostrava o contador 0/5 e nada
+  // dizia que o canal estava fora do ar.
+  const wppSess = c.whatsapp_sessao || {};
+  const wppOk = wppSess.ok !== false;
+  const wppAvisoHtml = wppOk ? "" : `
+    <div class="wpp-aviso">
+      <span class="wpp-aviso-ico">${ic("phone")}</span>
+      <div class="wpp-aviso-corpo">
+        <b>WhatsApp indisponível — nada vai ser enviado por esse canal</b>
+        <div class="wpp-aviso-detalhe">status=${esc(wppSess.status || "?")} · ${esc(wppSess.dica || "sessão fora do ar")}</div>
+        ${wppSess.qr_url ? `<a class="wpp-aviso-link" href="${esc(wppSess.qr_url)}" target="_blank" rel="noopener">Reconectar escaneando o QR ↗</a>` : ""}
+      </div>
+    </div>`;
 
   // ── progresso do contato (pedido do Diego 08/12/2026) ──────────────────
   // "quantos já entramos em contato por qualquer canal" e "quantos ainda
@@ -1360,6 +1425,7 @@ function painelContatoHtml() {
         ${statusRodandoHtml}
       </div>
 
+      ${wppAvisoHtml}
       ${progressoHtml}
       ${canaisStatusHtml}
 
@@ -1777,6 +1843,29 @@ function render() {
       limites.whatsapp = tetos.whatsapp || 5;
     }
     if (!canais.length) return;
+
+    // ── WhatsApp fora do ar: não pode passar batido ──────────────────────
+    // Pedido do Diego 09/12/2026: "se o wpp tiver com problema isso precisa
+    // ficar evidente ... se eu mandar enviar pelo wpp". Se o WhatsApp está
+    // marcado e a sessão está caída, o usuário tem que VER isso na hora de
+    // mandar enviar — não descobrir depois que nada saiu.
+    if (contatoCanaisSel.whatsapp) {
+      const s = (D.contato && D.contato.whatsapp_sessao) || {};
+      if (s.ok === false) {
+        const detalhe = `status: ${s.status || "?"}\n${s.dica || ""}`
+          + (s.qr_url ? `\nReconecte escaneando o QR: ${s.qr_url}` : "");
+        const soWhatsapp = !contatoCanaisSel.email && !contatoCanaisSel.instagram;
+        if (soWhatsapp) {
+          alert("WhatsApp indisponível — nada seria enviado.\n\n" + detalhe);
+          return;
+        }
+        if (!confirm("WhatsApp indisponível — nada será enviado por esse canal.\n\n"
+          + detalhe + "\n\nOs outros canais continuam normalmente.\n\nEnviar mesmo assim?")) {
+          return;
+        }
+      }
+    }
+
     $("#btn-contato-iniciar")?.setAttribute("disabled", "");
     try {
       await fetch("/api/contato", { method: "POST",
@@ -2368,6 +2457,25 @@ HTML = """<!doctype html>
   .contato-progresso-canais b{color:var(--cream);font-weight:650;
                                font-variant-numeric:tabular-nums}
   /* situação de cada canal na última rodada */
+  /* ── WhatsApp fora do ar: precisa ser OBVIO (pedido 09/12/2026) ───── */
+  .wpp-aviso{display:flex;gap:11px;align-items:flex-start;margin-bottom:12px;
+              padding:11px 13px;border-radius:8px;
+              background:rgba(251,113,133,.09);border:1px solid rgba(251,113,133,.45)}
+  .wpp-aviso-ico{display:inline-flex;align-items:center;justify-content:center;
+                 width:26px;height:26px;flex:0 0 auto;border-radius:6px;
+                 background:rgba(251,113,133,.16);color:var(--vermelho)}
+  .wpp-aviso-ico svg{width:14px;height:14px}
+  .wpp-aviso-corpo{display:flex;flex-direction:column;gap:3px;min-width:0}
+  .wpp-aviso-corpo b{font-size:12.5px;font-weight:650;color:var(--vermelho)}
+  .wpp-aviso-detalhe{font-size:11.5px;color:var(--cinza-claro);line-height:1.45}
+  .wpp-aviso-link{font-size:11.5px;color:var(--ambar);text-decoration:underline;
+                  text-underline-offset:2px;margin-top:2px}
+  .canal-alerta{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;
+                color:var(--vermelho);border:1px solid rgba(251,113,133,.4);
+                background:rgba(251,113,133,.1);border-radius:5px;padding:1px 6px;
+                white-space:nowrap}
+  .canal-alerta svg{width:11px;height:11px}
+
   .contato-canais-status{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px}
   .cs-chip{display:inline-flex;align-items:center;gap:5px;font-size:11px;
            padding:3px 8px;border-radius:6px;border:1px solid var(--line);
