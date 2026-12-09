@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Testes do fluxo de contato (WhatsApp/email/Instagram).
+
+Cobrem os dois bugs achados em 08/12/2026:
+
+BUG 1 — o canal era marcado como "concluído" mesmo com ZERO envios.
+  A fila (_executar_fila_worker) fazia `canais_concluidos.append(canal)`
+  sempre que o subprocesso do sender terminava, sem olhar o código de
+  saída: um canal bloqueado (teto/horário) ou com a sessão caída entrava
+  como "concluído" e o estado dizia que o contato tinha sido feito. Foi o
+  que escondeu a queda do WhatsApp por 12 dias.
+
+BUG 2 — garantir_sessao_ativa() gastava ~45s por ciclo em turnoff/turnon
+  sem chance de sucesso, porque não distinguia "cliente não inicializado"
+  (precisa reiniciar o worker da empresa no host do WPP) de "deslogado"
+  (precisa escanear QR). Nenhuma chamada de API conserta o primeiro caso.
+
+Rodar: python3 -m pytest scripts/test_contato.py -v
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+AQUI = Path(__file__).resolve().parent.parent
+SCRIPTS = AQUI / "scripts"
+
+
+def _carregar(nome):
+    """Importa um módulo do repo sem depender de o repo estar no path."""
+    spec = importlib.util.spec_from_file_location(f"t_{nome}", SCRIPTS / f"{nome}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[f"t_{nome}"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _StopEventFalso:
+    """Finge o _THREAD_STOP_EVENT da fila.
+
+    A worker chama is_set() 3x por canal: (1) antes de iniciar o canal,
+    (2) depois do subprocesso terminar e (3) no passo do funil (que chama
+    LLM). Só a 3ª precisa ser True — senão o teste dispara a leitura de
+    respostas por LLM e demora 15s.
+    """
+
+    def __init__(self):
+        self.chamadas = 0
+
+    def is_set(self):
+        self.chamadas += 1
+        return self.chamadas >= 3
+
+
+@pytest.fixture(scope="module")
+def wpp():
+    return _carregar("whatsapp_direct_sender")
+
+
+@pytest.fixture(scope="module")
+def fila():
+    return _carregar("fila_contato")
+
+
+# ───────────────────────── BUG 2: estado da sessão ─────────────────────────
+
+class _FakeWpp:
+    """Falsifica as 3 chamadas de rede do sender e conta cada uma."""
+
+    def __init__(self, status, cliente_inicializado=True, status_apos=None):
+        self.status = status
+        self.status_apos = status_apos
+        self.cliente_inicializado = cliente_inicializado
+        self.chamadas = []
+
+    def status_wpp(self):
+        self.chamadas.append("getStatus")
+        return self.status
+
+    def cliente_wpp(self):
+        self.chamadas.append("getOwnContactId")
+        return self.cliente_inicializado
+
+    def get(self, path):
+        self.chamadas.append(path)
+        return "true"
+
+
+def _patch_wpp(monkeypatch, wpp, fake):
+    monkeypatch.setattr(wpp, "_consultar_status_wpp", fake.status_wpp)
+    monkeypatch.setattr(wpp, "_consultar_cliente_wpp", fake.cliente_wpp)
+    monkeypatch.setattr(wpp, "_chamar_wpp_get", fake.get)
+    monkeypatch.setattr(wpp.time, "sleep", lambda *_: None)
+
+
+def test_sessao_ok_nao_toca_em_nada(wpp, monkeypatch):
+    """Sessão no ar: segue direto, sem turnon/turnoff."""
+    fake = _FakeWpp("inChat")
+    _patch_wpp(monkeypatch, wpp, fake)
+    ok, status, _dica = wpp.garantir_sessao_ativa()
+    assert ok is True
+    assert status == "inChat"
+    assert "turnonbot" not in fake.chamadas
+    assert "turnoffbot" not in fake.chamadas
+
+
+def test_cliente_nao_inicializado_falha_rapido_sem_tentar_ligar(wpp, monkeypatch):
+    """Cliente não inicializado: NENHUMA chamada de API resolve — precisa
+    reiniciar o worker no host. Não deve gastar tentativa nenhuma."""
+    fake = _FakeWpp("browserClose", cliente_inicializado=False)
+    _patch_wpp(monkeypatch, wpp, fake)
+    ok, status, dica = wpp.garantir_sessao_ativa()
+    assert ok is False
+    assert "nao_inicializado" in status or "não inicializado" in status
+    assert "worker" in dica.lower() or "reinici" in dica.lower()
+    # o ponto do fix: não tentar ligar/desligar 3x à toa
+    assert "turnonbot" not in fake.chamadas
+    assert "turnoffbot" not in fake.chamadas
+
+
+def test_deslogado_orienta_qr_e_nao_faz_turnoff_troca(wpp, monkeypatch):
+    """notLogged = sessão deslogada: precisa QR. Tenta ligar UMA vez e
+    desiste explicando (o turnoff/turnon em loop não reconecta sessão
+    deslogada)."""
+    fake = _FakeWpp("notLogged", status_apos="notLogged")
+    _patch_wpp(monkeypatch, wpp, fake)
+    ok, status, dica = wpp.garantir_sessao_ativa()
+    assert ok is False
+    assert "notLogged" in status
+    assert "qr" in dica.lower()
+    assert fake.chamadas.count("turnonbot") <= 1
+    assert "turnoffbot" not in fake.chamadas
+
+
+def test_browser_close_tenta_ligar_uma_vez(wpp, monkeypatch):
+    """browserClose = browser fechado: um turnonbot resolve se for
+    transitório; se não resolver, desiste (sem loop turnoff/turnon)."""
+    fake = _FakeWpp("browserClose")
+    _patch_wpp(monkeypatch, wpp, fake)
+    ok, status, _dica = wpp.garantir_sessao_ativa()
+    assert ok is False
+    assert fake.chamadas.count("turnonbot") <= 2
+    assert "turnoffbot" not in fake.chamadas
+
+
+# ───────────────────────── BUG 1: canal concluído sem enviar ─────────────────
+
+def test_classifica_canal_por_codigo_de_saida(fila):
+    """Só código 0 marca o canal como concluído."""
+    assert fila._classificar_resultado_canal("whatsapp", 0, "") == ("concluido", None)
+    assert fila._classificar_resultado_canal("whatsapp", 3, "fora do horário") == (
+        "bloqueado", "fora do horário")
+    assert fila._classificar_resultado_canal("whatsapp", 4, "sessão caiu") == (
+        "erro", "sessão caiu")
+    # código desconhecido = erro, nunca "concluído"
+    assert fila._classificar_resultado_canal("whatsapp", 9, "?")[0] == "erro"
+
+
+def test_fila_nao_marca_concluido_quando_o_sender_falha(tmp_path, monkeypatch, fila):
+    """Integração: sender que sai com 4 (falha) NÃO pode virar
+    'canais_concluidos' — tem que aparecer como erro com o motivo."""
+    # diretório falso com um sender stub que sai com 4
+    fake_aqui = tmp_path / "leadify"
+    (fake_aqui / "scripts").mkdir(parents=True)
+    stub = fake_aqui / "scripts" / "whatsapp_direct_sender.py"
+    stub.write_text("import sys\nsys.exit(4)\n")
+    (fake_aqui / "scripts" / "email_direct_sender.py").write_text("import sys\nsys.exit(0)\n")
+    (fake_aqui / "scripts" / "ig_direct_sender.py").write_text("import sys\nsys.exit(0)\n")
+
+    monkeypatch.setattr(fila, "AQUI", fake_aqui)
+    monkeypatch.setattr(fila, "STATE_FILE", fake_aqui / ".fila-contato-estado.json")
+    monkeypatch.setattr(fila, "_THREAD_STOP_EVENT", _StopEventFalso())
+    monkeypatch.setattr(fila, "_sincronizar_historico_apos_canal", lambda canal: None)
+    # o reason do erro vem do estado de execução escrito pelo sender
+    monkeypatch.setattr(fila, "_ler_erro_execucao", lambda canal: "sessão WPP caída")
+
+    fila._executar_fila_worker(["whatsapp"], {"whatsapp": 5})
+
+    st = json.loads((fake_aqui / ".fila-contato-estado.json").read_text())
+    assert st.get("canais_concluidos") == [], (
+        f"canal com falha entrou como concluído: {st.get('canais_concluidos')}")
+    assert "whatsapp" in (st.get("canais_com_erro") or {})
+    assert (st.get("canais_com_erro") or {}).get("whatsapp") == "sessão WPP caída"
+
+
+def test_fila_marca_concluido_quando_o_sender_da_ok(tmp_path, monkeypatch, fila):
+    """Sender que sai com 0 entra como concluído (comportamento normal)."""
+    fake_aqui = tmp_path / "leadify2"
+    (fake_aqui / "scripts").mkdir(parents=True)
+    for nome in ("whatsapp_direct_sender.py", "email_direct_sender.py",
+                 "ig_direct_sender.py"):
+        (fake_aqui / "scripts" / nome).write_text("import sys\nsys.exit(0)\n")
+
+    monkeypatch.setattr(fila, "AQUI", fake_aqui)
+    monkeypatch.setattr(fila, "STATE_FILE", fake_aqui / ".fila-contato-estado.json")
+    monkeypatch.setattr(fila, "_THREAD_STOP_EVENT", _StopEventFalso())
+    monkeypatch.setattr(fila, "_sincronizar_historico_apos_canal", lambda canal: None)
+    monkeypatch.setattr(fila, "_ler_erro_execucao", lambda canal: "")
+
+    fila._executar_fila_worker(["whatsapp"], {"whatsapp": 5})
+
+    st = json.loads((fake_aqui / ".fila-contato-estado.json").read_text())
+    assert st.get("canais_concluidos") == ["whatsapp"]
+    assert not (st.get("canais_com_erro") or {})
+
+
+def test_cliente_404_com_json_no_corpo_e_nao_inicializado(wpp, monkeypatch):
+    """getOwnContactId responde HTTP 404 com {"error":"Cliente ... não
+    inicializado"} quando o worker da empresa não subiu. O corpo precisa
+    ser lido no erro — se o except engolir, o sender cai no loop
+    turnoff/turnon (o bug de 08/12/2026)."""
+    import io
+    import urllib.error
+
+    corpo = json.dumps({"error": "Cliente devsync não inicializado"}).encode()
+    erro = urllib.error.HTTPError("http://x/getOwnContactId", 404, "Not Found", {}, io.BytesIO(corpo))
+
+    def _urlopen(req, timeout=None):
+        raise erro
+
+    monkeypatch.setattr(wpp, "WPP_BASE_URL", "http://x")
+    monkeypatch.setattr("urllib.request.urlopen", _urlopen)
+    assert wpp._consultar_cliente_wpp() is False
+
+
+def test_cliente_404_sem_json_nao_inicializado_nao_e_afirmado(wpp, monkeypatch):
+    """404 com corpo não-JSON (ex: rota inexistente) = não deu pra saber,
+    não pode ser interpretado como "cliente não inicializado"."""
+    import io
+    import urllib.error
+
+    corpo = b"<!DOCTYPE html><pre>Cannot GET /getOwnContactId</pre>"
+    erro = urllib.error.HTTPError("http://x/getOwnContactId", 404, "Not Found", {}, io.BytesIO(corpo))
+
+    def _urlopen(req, timeout=None):
+        raise erro
+
+    monkeypatch.setattr(wpp, "WPP_BASE_URL", "http://x")
+    monkeypatch.setattr("urllib.request.urlopen", _urlopen)
+    assert wpp._consultar_cliente_wpp() is None

@@ -118,6 +118,8 @@ def carregar_estado() -> Dict[str, Any]:
     st.setdefault("atualizado_em", None)
     st.setdefault("canais_planejados", [])
     st.setdefault("canais_concluidos", [])
+    st.setdefault("canais_bloqueados", {})
+    st.setdefault("canais_com_erro", {})
     st.setdefault("erro", None)
 
     if st.get("rodando"):
@@ -154,8 +156,53 @@ def _estado_padrao() -> Dict[str, Any]:
         "atualizado_em": None,
         "canais_planejados": [],
         "canais_concluidos": [],
+        "canais_bloqueados": {},
+        "canais_com_erro": {},
         "erro": None,
     }
+
+
+# ── resultado de um canal ─────────────────────────────────────────────
+# Código de saída que os senders (email/ig/whatsapp_direct_sender.py)
+# devolvem — contrato definido lá:
+#   0 = rodou (mandou >=1, ou não havia nada pendente)
+#   3 = bloqueado por condição externa (teto diário / fora do horário)
+#   4 = falha operacional (sessão caiu, nenhum envio confirmado)
+EXIT_OK = 0
+EXIT_BLOQUEADO = 3
+EXIT_FALHA = 4
+
+
+def _classificar_resultado_canal(canal: str, returncode: Optional[int], motivo: str) -> Tuple[str, Optional[str]]:
+    """Traduz o código de saída do sender em (status, motivo).
+
+    BUG de 08/12/2026: antes o canal entrava em "canais_concluidos" SEMPRE
+    que o subprocesso terminava — inclusive com ZERO envios (bloqueado por
+    teto/horário, ou com a sessão do WhatsApp caída). O estado dizia que o
+    contato tinha sido feito e a falha ficava invisível: o WhatsApp ficou
+    12 dias sem enviar nada e o painel dizia "concluído".
+    """
+    if returncode == EXIT_OK:
+        return "concluido", None
+    if returncode == EXIT_BLOQUEADO:
+        return "bloqueado", motivo or "bloqueado (teto/horário)"
+    return "erro", motivo or f"sender terminou com código {returncode}"
+
+
+def _ler_erro_execucao(canal: str) -> str:
+    """Lê o motivo da falha no estado de execução que o sender escreve
+    (.fila-contato-execucao.json) — é de onde sai a dica de remediação
+    (ex: "cliente WPP não inicializado — reiniciar o worker no host")."""
+    try:
+        p = AQUI / ".fila-contato-execucao.json"
+        if not p.exists():
+            return ""
+        dados = json.loads(p.read_text(encoding="utf-8"))
+        if dados.get("canal") != canal:
+            return ""
+        return (dados.get("erro") or "").strip()
+    except Exception:
+        return ""
 
 
 def salvar_estado(st: Dict[str, Any]) -> None:
@@ -378,8 +425,22 @@ def _executar_fila_worker(canais: List[str], limite_por_canal: Dict[str, int]) -
 
             _sincronizar_historico_apos_canal(canal)
 
+            # Só entra em "concluídos" se o sender de fato rodou bem. Canal
+            # que rodou mas não contatou ninguém (sessão caída, todos os
+            # envios falharam) fica marcado como erro/bloqueado — com o
+            # motivo — em vez de sumir como se tivesse dado certo.
+            motivo = _ler_erro_execucao(canal)
+            status_canal, motivo_final = _classificar_resultado_canal(
+                canal, proc.returncode, motivo)
+
             st = carregar_estado()
-            st.setdefault("canais_concluidos", []).append(canal)
+            if status_canal == "concluido":
+                st.setdefault("canais_concluidos", []).append(canal)
+            elif status_canal == "bloqueado":
+                st.setdefault("canais_bloqueados", {})[canal] = motivo_final
+            else:
+                st.setdefault("canais_com_erro", {})[canal] = motivo_final
+                st["erro"] = f"{canal}: {motivo_final}"
             salvar_estado(st)
 
         # Depois de email/instagram/whatsapp terem rodado, lê respostas nos

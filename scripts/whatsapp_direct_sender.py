@@ -39,6 +39,13 @@ from scripts.sync_schools_crm import api, PROJECT_ID, eh_cidade_hispana
 
 MAX_DAILY_SENDS = 5
 
+# Código de saída do sender — contrato com a fila (fila_contato.py).
+# Sem isso a fila não distinguishia "enviou" de "não mandou nada" e
+# marcava o canal como concluído mesmo com 0 envios (bug de 08/12/2026).
+EXIT_OK = 0          # rodou: mandou >=1, ou não havia nada pendente
+EXIT_BLOQUEADO = 3   # condição externa: teto diário / fora do horário
+EXIT_FALHA = 4       # falha operacional: sessão caiu, envio não confirmado
+
 # Horário comercial: evita contato fora de hora comercial razoável.
 HORA_INICIO, HORA_FIM = 8, 20
 
@@ -242,6 +249,48 @@ def _consultar_status_wpp():
         return None
 
 
+def _consultar_cliente_wpp():
+    """Diz se o CLIENTE WhatsApp da empresa está inicializado no servidor.
+
+    getOwnContactId volta {"success":true,...} quando há cliente. Quando o
+    worker da empresa não subiu, o servidor responde **HTTP 404** com o corpo
+    {"error":"Cliente <empresa> não inicializado"} — é esse estado que o
+    sender tratava como "browserClose travado" e tentava resolver com
+    turnoff/turnon, que NUNCA resolve porque a inicialização é server-side
+    (bug de 08/12/2026: a instância devsync ficou 12 dias com o cliente
+    caído e o sender gastava ~45s por ciclo girando turnoff/turnon).
+
+    True = inicializado | False = NÃO inicializado | None = não deu pra saber.
+    """
+    import urllib.request
+    import urllib.error
+    try:
+        req = urllib.request.Request(f"{WPP_BASE_URL}/getOwnContactId", headers=_WPP_HEADERS)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            corpo = r.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        # 404 é a resposta NORMAL quando a empresa não tem cliente — o
+        # corpo traz o motivo. Lê mesmo assim (o except genérico engolia
+        # e devolvia "não sei", que é justamente o caso que importa).
+        try:
+            corpo = e.read().decode("utf-8")
+        except Exception:
+            return None
+    except Exception:
+        return None
+    try:
+        dados = json.loads(corpo)
+    except Exception:
+        # corpo não-JSON (ex: página de erro do Express) = não deu pra saber
+        return None
+    if isinstance(dados, dict):
+        if dados.get("success"):
+            return True
+        if dados.get("error"):
+            return False
+    return None
+
+
 def _chamar_wpp_get(path):
     import urllib.request
     try:
@@ -252,37 +301,82 @@ def _chamar_wpp_get(path):
         return f"erro: {e}"
 
 
-def garantir_sessao_ativa(tentativas=3, espera_s=5):
+# Motivo de falha da sessão, com a ação certa para cada um. O painel e o
+# log mostram a dica — não adianta "tenta de novo" quando o problema é
+# outro (bug de 08/12/2026).
+SESSAO_NAO_INICIALIZADA = "nao_inicializado"
+
+DICA_NAO_INICIALIZADA = (
+    "cliente WhatsApp da empresa não inicializado no servidor do WPP — "
+    "reiniciar o worker da empresa no host; nenhuma chamada de API resolve"
+)
+DICA_DESLOGADO = (
+    "sessão deslogada — reconectar escaneando o QR "
+    "(GET /<empresa>/getQrCodeWpp) no WhatsApp do número da empresa"
+)
+DICA_NAO_VOLTOU = (
+    "navegador do WhatsApp não voltou depois de ligar — reiniciar o worker "
+    "da empresa no host do WPP"
+)
+
+
+def garantir_sessao_ativa(tentativas=2, espera_s=5):
     """
+    Garante a sessão do WhatsApp no ar antes de enviar.
+
     Resiliência pedida pelo Diego (2026-11-27): "se tiver off, dá um
     turnonbot antes pra levantar até ficar inChat, se tiver travado dá um
-    turnoffbot e depois turnonbot e verifica".
+    turnoffbot e depois turnonbot e verifica" — mas com o estado certo
+    para cada caso (bug de 08/12/2026):
 
     - status OK (inChat/isLogged/...) → não faz nada, segue o envio.
-    - status vazio/null (desligado) → chama turnonbot, espera, reconsulta.
-    - status travado (browserClose/notLogged/CLOSED/...) → chama turnoffbot,
-      espera, chama turnonbot, espera, reconsulta.
-    Tenta algumas vezes antes de desistir. Retorna (ok, status_final).
+    - cliente NÃO inicializado (getOwnContactId volta erro) → o worker da
+      empresa não subiu no host. NENHUMA chamada de API conserta isso:
+      desiste na hora e diz o que fazer, em vez de girar turnoff/turnon.
+    - notLogged → sessão deslogada: precisa QR, turnonbot não reautentica.
+      Tenta ligar UMA vez e desiste explicando.
+    - browserClose/CLOSED/... → navegador fechado: tenta ligar (1 turnonbot
+      por tentativa, sem o turnoff que só piorava).
+    - status vazio/null → desligado: liga.
+
+    Devolve (ok, status, dica). A dica é a ação de remediação.
     """
-    for tentativa in range(1, tentativas + 1):
+    status = _consultar_status_wpp()
+    if status in _STATUS_OK:
+        return True, status, ""
+
+    # Cliente não inicializado: falha rápido — nem uma tentativa gasta.
+    if _consultar_cliente_wpp() is False:
+        return False, SESSAO_NAO_INICIALIZADA, DICA_NAO_INICIALIZADA
+
+    # notLogged: uma tentativa de ligar e desiste com a instrução do QR.
+    if status == "notLogged":
+        print("  🔑 Sessão deslogada (notLogged) — ligando (se não voltar, precisa QR)...")
+        _chamar_wpp_get("turnonbot")
+        time.sleep(espera_s)
         status = _consultar_status_wpp()
         if status in _STATUS_OK:
-            return True, status
+            return True, status, ""
+        return False, status or "notLogged", DICA_DESLOGADO
 
+    for tentativa in range(1, max(1, tentativas) + 1):
         if status in _STATUS_TRAVADO:
-            print(f"  🔁 Sessão WhatsApp travada ({status}) — desligando e religando (tentativa {tentativa}/{tentativas})...")
-            _chamar_wpp_get("turnoffbot")
-            time.sleep(espera_s)
-            _chamar_wpp_get("turnonbot")
+            print(f"  🔁 Sessão travada ({status}) — ligando de novo (tentativa {tentativa}/{tentativas})...")
         else:
             # status None/vazio = desligado de vez, só precisa ligar
-            print(f"  🔌 Sessão WhatsApp desligada (status={status}) — ligando (tentativa {tentativa}/{tentativas})...")
-            _chamar_wpp_get("turnonbot")
-
+            print(f"  🔌 Sessão desligada (status={status}) — ligando (tentativa {tentativa}/{tentativas})...")
+        _chamar_wpp_get("turnonbot")
         time.sleep(espera_s)
+        status = _consultar_status_wpp()
+        if status in _STATUS_OK:
+            return True, status, ""
 
-    status_final = _consultar_status_wpp()
-    return status_final in _STATUS_OK, status_final
+    # Não voltou: a dica depende do estado final.
+    if status == "notLogged":
+        return False, status, DICA_DESLOGADO
+    if status in _STATUS_TRAVADO:
+        return False, status, DICA_NAO_VOLTOU
+    return False, status or "desconhecido", DICA_NAO_INICIALIZADA
 
 
 def _enviar_whatsapp_real(numero, mensagem):
@@ -423,18 +517,20 @@ def main():
             print(f"   Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
             escrever_estado_exec(rodando=False, fase="bloqueado", erro=motivo,
                                  etapa=None, lead=None, indice=0, total=0)
-            return
+            return EXIT_BLOQUEADO
 
     print(f"Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
 
     if not args.dry_run:
-        sessao_ok, status = garantir_sessao_ativa()
+        sessao_ok, status, dica = garantir_sessao_ativa()
         if not sessao_ok:
-            motivo = f"sessão WhatsApp indisponível (status={status}) após tentar reconectar"
+            motivo = f"sessão WhatsApp indisponível (status={status})"
+            if dica:
+                motivo = f"{motivo} — {dica}"
             print(f"🛑 {motivo}")
             escrever_estado_exec(rodando=False, fase="bloqueado", erro=motivo,
                                  etapa=None, lead=None, indice=0, total=0)
-            return
+            return EXIT_FALHA
         print(f"  ✅ Sessão WhatsApp ativa (status={status})")
 
     schools = get_pending_schools(limit=args.limit, st=st)
@@ -442,13 +538,15 @@ def main():
         print("Nenhuma escola pendente com WhatsApp encontrada no CRM.")
         escrever_estado_exec(rodando=False, fase="concluido", etapa=None, lead=None,
                              indice=0, total=0, ultimo=None)
-        return
+        return EXIT_OK
 
     print(f"Encontradas {len(schools)} escolas para contato.")
     escrever_estado_exec(rodando=True, fase="processando", indice=0, total=len(schools),
                          lead=None, etapa="preparando envios", ultimo=None)
 
     ultimo_resultado = None
+    enviados_confirmados = 0
+    envios_tentados = 0
     for idx, school in enumerate(schools):
         if not args.dry_run:
             ok, motivo = pode_enviar(st, args.limit)
@@ -480,6 +578,9 @@ def main():
 
         ok_api, detalhe = _enviar_whatsapp_real(whatsapp, mensagem)
         entregue = ok_api or confirmar_entrega(whatsapp, mensagem)
+        envios_tentados += 1
+        if entregue:
+            enviados_confirmados += 1
         status_txt = "ENVIADO" if entregue else "FALHOU"
         print(f"  Resultado: {status_txt}" + ("" if ok_api else " (API disse falha, confirmado via histórico)" if entregue else ""))
 
@@ -509,9 +610,17 @@ def main():
     print(f"\nProcessamento concluído. Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
     if enviados_hoje(st) >= MAX_DAILY_SENDS:
         print("🛑 Teto diário atingido — novas execuções hoje serão bloqueadas.")
-    escrever_estado_exec(rodando=False, fase="concluido", etapa=None, lead=None,
-                         ultimo=ultimo_resultado)
+    # Sai com 4 quando tentou enviar e NENHUM envio foi confirmado: a fila
+    # precisa saber que o canal rodou mas não contatou ninguém (antes ela
+    # marcava "concluído" em qualquer caso).
+    fase = "concluido" if (enviados_confirmados > 0 or envios_tentados == 0) else "erro"
+    erro = None if fase == "concluido" else "nenhum envio confirmado nesta rodada"
+    escrever_estado_exec(rodando=False, fase=fase, etapa=None, lead=None,
+                         ultimo=ultimo_resultado, erro=erro)
+    if fase == "erro":
+        return EXIT_FALHA
+    return EXIT_OK
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

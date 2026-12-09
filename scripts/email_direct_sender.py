@@ -26,6 +26,14 @@ from scripts.sync_schools_crm import api, PROJECT_ID, eh_cidade_hispana
 
 MAX_DAILY_SENDS = 100
 
+# Código de saída do sender — contrato com a fila (fila_contato.py).
+# Sem isso a fila não distinguiria "enviou" de "não mandou nada" e
+# marcava o canal como concluído mesmo com 0 envios (bug de 08/12/2026).
+EXIT_OK = 0          # rodou: mandou >=1, ou não havia nada pendente
+EXIT_BLOQUEADO = 3   # condição externa: teto diário / fora do horário
+EXIT_FALHA = 4       # falha operacional: nada foi confirmado
+
+
 # Horário comercial: evita enviar de madrugada (parece menos automatizado).
 HORA_INICIO, HORA_FIM = 8, 20
 
@@ -239,7 +247,7 @@ def main():
             print(f"   Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
             escrever_estado_exec(rodando=False, fase="bloqueado", erro=motivo,
                                  etapa=None, lead=None, indice=0, total=0)
-            return
+            return EXIT_BLOQUEADO
 
     print(f"Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
 
@@ -248,13 +256,15 @@ def main():
         print("Nenhuma escola pendente com e-mail encontrada no CRM.")
         escrever_estado_exec(rodando=False, fase="concluido", etapa=None, lead=None,
                              indice=0, total=0, ultimo=None)
-        return
+        return EXIT_OK
 
     print(f"Encontradas {len(schools)} escolas para contato.")
     escrever_estado_exec(rodando=True, fase="processando", indice=0, total=len(schools),
                          lead=None, etapa="preparando envios", ultimo=None)
 
     ultimo_resultado = None
+    enviados_confirmados = 0
+    envios_tentados = 0
     for idx, school in enumerate(schools):
         if not args.dry_run:
             ok, motivo = pode_enviar(st, args.limit)
@@ -285,7 +295,9 @@ def main():
         print(f"  Resultado: {res.get('status')}")
 
         agora = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        envios_tentados += 1
         if res.get("success"):
+            enviados_confirmados += 1
             new_status = "CONTATO_FEITO" if not args.dry_run else "DRY_RUN_OK"
             if not args.dry_run:
                 registrar_envio(st, cid, nome, email)
@@ -309,10 +321,16 @@ def main():
     print(f"\nProcessamento concluído. Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
     if enviados_hoje(st) >= MAX_DAILY_SENDS:
         print("🛑 Teto diário atingido — novas execuções hoje serão bloqueadas.")
-    escrever_estado_exec(rodando=False, fase="concluido", etapa=None, lead=None,
-                         ultimo=ultimo_resultado,
+    # Sai com 4 quando tentou enviar e NENHUM envio foi confirmado: a fila
+    # precisa saber que o canal rodou mas não contatou ninguém (antes ela
+    # marcava "concluído" em qualquer caso).
+    fase = "concluido" if (enviados_confirmados > 0 or envios_tentados == 0) else "erro"
+    erro = None if fase == "concluido" else "nenhum envio confirmado nesta rodada"
+    escrever_estado_exec(rodando=False, fase=fase, etapa=None, lead=None,
+                         ultimo=ultimo_resultado, erro=erro,
                          duracao_min=None)
+    return EXIT_OK if fase == "concluido" else EXIT_FALHA
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
