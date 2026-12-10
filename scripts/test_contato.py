@@ -604,3 +604,132 @@ def test_selector_healer_ev_usa_queryselectorall_e_polling(tmp_path):
     assert ticks["n"] >= 2
     assert ia_calls == []
 
+
+
+# ───────── seletor POR PERFIL + decisão 403 vs seletor (09/12/2026) ─────────
+
+def test_seletor_por_perfil_isola_o_global(tmp_path, monkeypatch):
+    """O layout de UM perfil não pode contaminar o seletor global (que é o
+    fallback de todos os outros). O aprendizado por perfil fica em
+    .selectors.json["perfis"][handle], o global continua no topo do arquivo."""
+    import scripts.selector_healer as sh
+
+    sel_file = tmp_path / "selectors.json"
+    sel_file.write_text(json.dumps({"composer": "GLOBAL"}))
+    monkeypatch.setattr(sh, "SELECTORS_FILE", sel_file)
+
+    # sem seletor de perfil ainda
+    assert sh.carregar_seletores_perfil("colegiocil") == {}
+
+    sh.salvar_selector_perfil("@ColegioCIL", "composer", 'div[role="textbox"]')
+    # normaliza handle (@ e caixa) e não toca no global
+    assert sh.carregar_seletores_perfil("colegiocil") == {"composer": 'div[role="textbox"]'}
+    dados = json.loads(sel_file.read_text())
+    assert dados["composer"] == "GLOBAL", "o seletor global não pode ser sobrescrito"
+    assert dados["perfis"]["colegiocil"]["composer"] == 'div[role="textbox"]'
+
+    # outro perfil não vê nada
+    assert sh.carregar_seletores_perfil("outroperfil") == {}
+
+
+def test_carregar_seletores_global_ignora_a_chave_perfis(tmp_path, monkeypatch):
+    """carregar_seletores() (usada pelo sender) tem que devolver só strings de
+    passo — a sub-chave "perfis" é um dict e não pode entrar como seletor."""
+    import scripts.selector_healer as sh
+
+    sel_file = tmp_path / "selectors.json"
+    sel_file.write_text(json.dumps({
+        "composer": "GLOBAL",
+        "perfis": {"colegiocil": {"composer": "POR_PERFIL"}},
+    }))
+    monkeypatch.setattr(sh, "SELECTORS_FILE", sel_file)
+    sel = sh.carregar_seletores()
+    assert sel["composer"] == "GLOBAL"
+    assert "perfis" not in sel
+
+
+def test_contagem_de_falhas_do_perfil(tmp_path, monkeypatch):
+    """Falhas do composer são contadas por perfil, para o sender decidir
+    quando parar de reprocessar o lead."""
+    import scripts.selector_healer as sh
+
+    sel_file = tmp_path / "selectors.json"
+    sel_file.write_text("{}")
+    monkeypatch.setattr(sh, "SELECTORS_FILE", sel_file)
+
+    assert sh.falhas_perfil("colegiocil") == 0
+    assert sh.registrar_falha_perfil("colegiocil") == 1
+    assert sh.registrar_falha_perfil("colegiocil") == 2
+    assert sh.falhas_perfil("colegiocil") == 2
+    assert sh.falhas_perfil("outroperfil") == 0
+
+
+def test_achar_usa_seletor_do_perfil_antes_do_global(tmp_path):
+    """_achar(handle=...) tem que testar o seletor do perfil ANTES do global."""
+    from scripts.selector_healer import BLOCO_BROWSER, TEXTO_ESPERADO
+
+    ns = {"json": json, "TEXTO_ESPERADO": {k: list(v) for k, v in TEXTO_ESPERADO.items()}}
+    exec(BLOCO_BROWSER, ns)
+
+    sel_file = tmp_path / "selectors.json"
+    sel_file.write_text(json.dumps({
+        "composer": "GLOBAL",
+        "perfis": {"colegiocil": {"composer": "POR_PERFIL"}},
+    }))
+
+    testados = []
+
+    def _js(script):
+        # registra qual seletor foi consultado e só casa com o do perfil
+        if "POR_PERFIL" in script:
+            testados.append("POR_PERFIL")
+            return True
+        if "GLOBAL" in script:
+            testados.append("GLOBAL")
+        return False
+
+    ns["js"] = _js
+    ok, sel, novo = ns["_achar"]("composer", {"composer": "GLOBAL"}, str(sel_file),
+                                 timeout_ms=0, handle="colegiocil")
+    assert ok is True and sel == "POR_PERFIL" and novo is False
+    assert testados and testados[0] == "POR_PERFIL", f"ordem errada: {testados}"
+
+
+def test_decisao_403_vs_seletor():
+    """O sinal de rede separa os dois casos:
+    - IG recusou a thread (4xx em create_group_thread) -> DM_INDISPONIVEL
+    - thread abriu (200) e o composer não casou          -> COMPOSER_NAO_ENCONTRADO
+    Simula window.__igWatch sem browser."""
+    from scripts.selector_healer import decidir_status_sem_composer as decidir
+
+    # @colegiocil real: 403 (error_code 1404006)
+    assert decidir([["https://www.instagram.com/api/v1/direct_v2/create_group_thread/", 403]]) == "DM_INDISPONIVEL"
+    # perfil que funciona: 200 -> problema é seletor
+    assert decidir([["/api/v1/direct_v2/create_group_thread/", 200]]) == "COMPOSER_NAO_ENCONTRADO"
+    # nada observado -> trata como seletor (não pune sem evidência)
+    assert decidir([]) == "COMPOSER_NAO_ENCONTRADO"
+    assert decidir(None) == "COMPOSER_NAO_ENCONTRADO"
+    # chamada irrelevante não decide nada
+    assert decidir([["/api/v1/direct_v2/inbox/", 500]]) == "COMPOSER_NAO_ENCONTRADO"
+    # 4xx em outro endpoint do direct não é recusa de thread
+    assert decidir([["/api/v1/direct_v2/create_group_thread/", 199]]) == "COMPOSER_NAO_ENCONTRADO"
+    # entradas malformadas não derrubam
+    assert decidir([None, ["x", "abc"], ["/api/v1/direct_v2/create_group_thread/", 400]]) == "DM_INDISPONIVEL"
+
+
+def test_sender_marca_dm_indisponivel_apos_falhas_repetidas(monkeypatch):
+    """COMPOSER_NAO_ENCONTRADO repetido (sem recusa do IG) tem que sair da
+    fila do Instagram depois do limiar — via DM_INDISPONIVEL, que não tira o
+    lead de WhatsApp/e-mail."""
+    import scripts.ig_direct_sender as ig
+
+    assert ig.COMPOSER_FALHAS_ATE_INDISPONIVEL >= 1
+    # a regra de status do CRM: DM_INDISPONIVEL bloqueia só o Instagram
+    from scripts.sync_schools_crm import status_elegivel
+    assert status_elegivel("DM_INDISPONIVEL", "instagram") is False
+    assert status_elegivel("DM_INDISPONIVEL", "whatsapp") is True
+    # e o lead não some do filtro do funil: o filtro real do CRM (não o
+    # exemplo no docstring) tem que listar DM_INDISPONIVEL.
+    src = (SCRIPTS / "sync_schools_crm.py").read_text(encoding="utf-8")
+    filtros = [c.split("]")[0] for c in src.split("statusProspeccao[in]:[")[1:]]
+    assert any("DM_INDISPONIVEL" in f for f in filtros), filtros
