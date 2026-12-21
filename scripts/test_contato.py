@@ -733,3 +733,73 @@ def test_sender_marca_dm_indisponivel_apos_falhas_repetidas(monkeypatch):
     src = (SCRIPTS / "sync_schools_crm.py").read_text(encoding="utf-8")
     filtros = [c.split("]")[0] for c in src.split("statusProspeccao[in]:[")[1:]]
     assert any("DM_INDISPONIVEL" in f for f in filtros), filtros
+
+
+# ───────────── config local + conta Instagram esperada (21/12/2026) ─────────
+
+def test_config_leadify_default_salvar_e_preservar(tmp_path, monkeypatch):
+    cfg = _carregar("config_leadify")
+    monkeypatch.setattr(cfg, "CONFIG_FILE", tmp_path / "cfg.json")
+    assert cfg.conta_instagram() == "devsyncoficial"
+    cfg.salvar(instagram_conta="@DevSync_Oficial", outro_campo=1)
+    assert cfg.conta_instagram() == "devsync_oficial"
+    cfg.salvar(instagram_conta="nova.conta")
+    assert cfg.carregar().get("outro_campo") == 1
+    assert cfg.normalizar_conta("@Abc") == "abc"
+    assert cfg.normalizar_conta("") == ""
+    assert cfg.normalizar_conta("a b") == ""
+
+
+def test_conta_instagram_classificar():
+    ci = _carregar("conta_instagram")
+    assert ci.classificar({"login": False, "edit": True}, "x")["status"] == "ok"
+    assert ci.classificar({"login": True, "edit": False}, "x")["status"] == "deslogado"
+    r = ci.classificar({"login": False, "edit": False}, "x")
+    assert r["ok"] is False and r["status"] == "outra_conta" and "x" in r["dica"]
+
+
+def test_eh_fixo_br_e_get_pending_registra_sem_whatsapp(wpp, monkeypatch):
+    assert wpp.eh_fixo_br("+552225228089") is True
+    assert wpp.eh_fixo_br("+5522998015948") is False
+    assert wpp.eh_fixo_br("593962044567") is False
+
+    monkeypatch.setattr(wpp, "listar_companys_elegiveis", lambda *a, **k: [
+        {"id": "fixo", "name": "Fixo", "whatsappContato": "+552225228089", "statusProspeccao": "APROVADO"},
+        {"id": "cel", "name": "Cel", "whatsappContato": "+5522998015948", "statusProspeccao": "APROVADO"},
+    ])
+    st = {"historico": {}, "sem_whatsapp": {}}
+    pend = wpp.get_pending_schools(limit=10, st=st)
+    assert [c["id"] for c in pend] == ["cel"]
+    assert "fixo" in st["sem_whatsapp"]
+    # volta a rodar: fixo já está em sem_whatsapp e não reaparece
+    pend2 = wpp.get_pending_schools(limit=10, st=st)
+    assert [c["id"] for c in pend2] == ["cel"]
+
+
+def test_ainda_elegivel_usa_status_elegivel_por_canal(wpp, monkeypatch):
+    monkeypatch.setattr(wpp, "api", lambda *a, **k: {"data": {"c": {"statusProspeccao": "CONTATO_INDICADO"}}})
+    assert wpp.ainda_elegivel("c") is True
+    monkeypatch.setattr(wpp, "api", lambda *a, **k: {"data": {"c": {"statusProspeccao": "DM_INDISPONIVEL"}}})
+    assert wpp.ainda_elegivel("c") is True
+    monkeypatch.setattr(wpp, "api", lambda *a, **k: {"data": {"c": {"statusProspeccao": "CONTATO_FEITO"}}})
+    assert wpp.ainda_elegivel("c") is False
+
+
+def test_status_conta_instagram_status_antigo_nao_vale(tmp_path, monkeypatch):
+    """Admin trocou a conta esperada: o status gravado para a conta ANTIGA
+    não pode continuar valendo como ok (Review Focus)."""
+    sys.path.insert(0, str(SCRIPTS))
+    import config_leadify as cfg
+    import conta_instagram as ci
+    monkeypatch.setattr(cfg, "CONFIG_FILE", tmp_path / "cfg.json")
+    monkeypatch.setattr(ci, "STATUS_FILE", tmp_path / "status.json")
+    ci.STATUS_FILE.write_text(json.dumps({"ok": False, "status": "outra_conta",
+                                          "esperada": "devsyncoficial", "dica": "x"}))
+    import scripts.dash as dash
+    r = dash._status_conta_instagram()
+    assert r["esperada"] == "devsyncoficial" and r["verificada"] is True and r["ok"] is False
+    cfg.salvar(instagram_conta="outraconta")
+    r2 = dash._status_conta_instagram()
+    assert r2["esperada"] == "outraconta"
+    assert r2["verificada"] is False
+    assert r2["ok"] is True, "status da conta antiga não pode bloquear a nova conta"

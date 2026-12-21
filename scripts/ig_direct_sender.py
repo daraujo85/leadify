@@ -178,8 +178,6 @@ def get_pending_schools(limit=5, st=None):
     return pending[:limit]
 
 
-_STATUS_ELEGIVEL = (None, "", "PENDENTE", "NOVO", "APROVADO")
-
 
 def ainda_elegivel(cid):
     """
@@ -197,7 +195,7 @@ def ainda_elegivel(cid):
     try:
         atual = api("GET", f"/companies/{cid}")
         dados = next(iter(atual.get("data", {}).values()), {}) or {}
-        return dados.get("statusProspeccao") in _STATUS_ELEGIVEL
+        return status_elegivel(dados.get("statusProspeccao"), "instagram")
     except Exception:
         # Falha de rede/CRM: não bloqueia a execução por uma falha transitória,
         # mas também não é garantia — só o melhor esforço.
@@ -433,7 +431,8 @@ def main():
     parser.add_argument("--fora-de-hora", action="store_true", help="Permite rodar fora da janela de envio (9h-23h)")
     args = parser.parse_args()
 
-    print(f"=== Disparador de Directs Instagram (@devsyncoficial) ===")
+    import config_leadify
+    print(f"=== Disparador de Directs Instagram (@{config_leadify.conta_instagram()}) ===")
     print(f"Modo: {'DRY-RUN (Simulação)' if args.dry_run else 'PRODUÇÃO (Envio Real)'}")
 
     st = carregar_estado()
@@ -449,6 +448,19 @@ def main():
             print(f"⚠️  {motivo} — prosseguindo por --fora-de-hora")
 
     print(f"Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
+
+    if not args.dry_run:
+        # a conta logada no Chrome precisa ser a configurada pelo admin —
+        # senão os DMs saem pelo perfil errado (21/12/2026)
+        import conta_instagram
+        r = conta_instagram.verificar()
+        if not r.get("ok"):
+            motivo = f"conta Instagram não confere — {r.get('dica') or r.get('status')}"
+            print(f"🛑 {motivo}")
+            escrever_estado_exec(rodando=False, fase="bloqueado", erro=motivo,
+                                 etapa=None, lead=None, indice=0, total=0)
+            return EXIT_FALHA
+        print(f"  ✅ Conta Instagram confere: @{r.get('esperada')}")
 
     schools = get_pending_schools(limit=args.limit, st=st)
     if not schools:

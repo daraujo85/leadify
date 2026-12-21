@@ -42,7 +42,11 @@ from scripts.sync_schools_crm import api, PROJECT_ID
 RE_NAO_LIDA = re.compile(r"(\d+)\s*(new messages?|novas mensagens?|mensagens? novas?)", re.I)
 
 # Conta própria — nunca é o contato que respondeu.
-CONTA_PROPRIA = "devsyncoficial"
+try:
+    import config_leadify
+except ImportError:
+    from scripts import config_leadify
+CONTA_PROPRIA = config_leadify.conta_instagram()
 
 # ── utilidades ──────────────────────────────────────────────────────────────
 

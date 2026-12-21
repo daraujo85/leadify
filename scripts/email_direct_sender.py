@@ -231,8 +231,6 @@ def get_pending_schools(limit=5, st=None):
     return pending[:limit]
 
 
-_STATUS_ELEGIVEL = (None, "", "PENDENTE", "NOVO", "APROVADO")
-
 
 def ainda_elegivel(cid):
     """Reconsulta o CRM antes de cada envio — ver ig_direct_sender.py para
@@ -241,7 +239,7 @@ def ainda_elegivel(cid):
     try:
         atual = api("GET", f"/companies/{cid}")
         dados = next(iter(atual.get("data", {}).values()), {}) or {}
-        return dados.get("statusProspeccao") in _STATUS_ELEGIVEL
+        return status_elegivel(dados.get("statusProspeccao"), "email")
     except Exception:
         return True
 

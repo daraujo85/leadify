@@ -112,17 +112,24 @@ def _hoje():
 
 def carregar_estado():
     if not STATE_FILE.exists():
-        return {"dia": _hoje(), "enviados": [], "historico": {}}
+        return {"dia": _hoje(), "enviados": [], "historico": {}, "sem_whatsapp": {}}
     try:
         st = json.loads(STATE_FILE.read_text())
     except Exception:
-        return {"dia": _hoje(), "enviados": [], "historico": {}}
+        return {"dia": _hoje(), "enviados": [], "historico": {}, "sem_whatsapp": {}}
     if st.get("dia") != _hoje():
         st["dia"] = _hoje()
         st["enviados"] = []
     st.setdefault("enviados", [])
     st.setdefault("historico", {})
+    st.setdefault("sem_whatsapp", {})
     return st
+
+def eh_fixo_br(numero):
+    """Fixo BR (55 + DDD + 8 dígitos, 12 no total, sem 9º) não tem
+    WhatsApp — ignorado e registrado em sem_whatsapp, sem retentar."""
+    d = re.sub(r"\D", "", numero or "")
+    return d.startswith("55") and len(d) == 12
 
 
 def salvar_estado(st):
@@ -452,7 +459,7 @@ def confirmar_entrega(numero, texto_esperado_trecho, tentativas=2, espera_s=3):
     return False
 
 
-def get_pending_schools(limit=5, st=None):
+def get_pending_schools(limit=5, st=None, registrar_fixos=True):
     # lista PAGINADA: limit=300 na API do Twenty devolve so os 200
     # primeiros (limit maior e ignorado) — sem paginar a fila via so os
     # primeiros 200 ids e deixa o resto do funil invisivel (bug de
@@ -465,12 +472,20 @@ def get_pending_schools(limit=5, st=None):
     # do CRM nao sabe o que e' bloqueio de qual canal -- por isso a
     # elegibilidade e' resolvida aqui (status_elegivel).
     companies = listar_companys_elegiveis(CANAL_CRM, PROJECT_ID)
-    ja_enviados = set((st or {}).get("historico", {}).keys())
+    st = st if st is not None else {}
+    ja_enviados = set(st.get("historico", {}).keys())
+    sem_whatsapp = st.setdefault("sem_whatsapp", {})
     pending = []
     for c in companies:
         whatsapp = c.get("whatsappContato")
         status = c.get("statusProspeccao")
-        if c.get("id") in ja_enviados:
+        cid = c.get("id")
+        if cid in ja_enviados or cid in sem_whatsapp:
+            continue
+        if eh_fixo_br(whatsapp):
+            if registrar_fixos:
+                sem_whatsapp[cid] = {"numero": whatsapp,
+                                     "em": time.strftime("%Y-%m-%dT%H:%M:%S")}
             continue
         # elegibilidade POR CANAL: o statusProspeccao e' compartilhado
         # entre os canais — um status de bloqueio de OUTRO canal nao
@@ -482,20 +497,20 @@ def get_pending_schools(limit=5, st=None):
     return pending[:limit]
 
 
-_STATUS_ELEGIVEL = (None, "", "PENDENTE", "NOVO", "APROVADO")
-
 
 def ainda_elegivel(cid):
     """Reconsulta o CRM antes de cada envio — ver ig_direct_sender.py para
     o bug real que isso corrige (lead marcado FORA no meio de uma rodada
-    longa continuava recebendo contato porque a lista só era lida 1x)."""
+    longa continuava recebendo contato porque a lista so era lida 1x).
+    Usa a MESMA regra da fila (status_elegivel por canal): a tupla propria
+    rejeitava CONTATO_INDICADO/DM_INDISPONIVEL que a query de pendentes
+    traz como elegiveis (bug 21/12/2026)."""
     try:
         atual = api("GET", f"/companies/{cid}")
         dados = next(iter(atual.get("data", {}).values()), {}) or {}
-        return dados.get("statusProspeccao") in _STATUS_ELEGIVEL
+        return status_elegivel(dados.get("statusProspeccao"), "whatsapp")
     except Exception:
         return True
-
 
 def _smoke_test_budget_agente():
     """Teste do budget separado do agente conversacional (Task 5). Não
@@ -550,11 +565,23 @@ def main():
             return EXIT_FALHA
         print(f"  ✅ Sessão WhatsApp ativa (status={status})")
 
-    schools = get_pending_schools(limit=args.limit, st=st)
+    if args.dry_run:
+        # em dry-run não grava estado: conta fixos num dict descartável
+        st_dry = {"historico": st.get("historico", {}), "sem_whatsapp": {}}
+        schools = get_pending_schools(limit=args.limit, st=st_dry)
+        fixos_ignorados = len(st_dry["sem_whatsapp"])
+    else:
+        antes_sem = len(st.get("sem_whatsapp") or {})
+        schools = get_pending_schools(limit=args.limit, st=st)
+        fixos_ignorados = len(st.get("sem_whatsapp") or {}) - antes_sem
+        if fixos_ignorados > 0:
+            salvar_estado(st)
+    if fixos_ignorados > 0:
+        print(f"  ⏭️  {fixos_ignorados} lead(s) ignorado(s): número fixo BR (sem WhatsApp)")
     if not schools:
         print("Nenhuma escola pendente com WhatsApp encontrada no CRM.")
         escrever_estado_exec(rodando=False, fase="concluido", etapa=None, lead=None,
-                             indice=0, total=0, ultimo=None)
+                             indice=0, total=0, ultimo=None, fixos_ignorados=fixos_ignorados)
         return EXIT_OK
 
     print(f"Encontradas {len(schools)} escolas para contato.")
@@ -577,6 +604,16 @@ def main():
         whatsapp = school["whatsappContato"]
         cid = school["id"]
         cidade = school.get("cidade")
+
+        if eh_fixo_br(whatsapp):
+            if not args.dry_run:
+                st.setdefault("sem_whatsapp", {})[cid] = {
+                    "numero": whatsapp, "em": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                salvar_estado(st)
+                fixos_ignorados += 1
+            print(f"\n[{idx+1}/{len(schools)}] Ignorado: {nome} ({whatsapp}) — número fixo BR, sem WhatsApp")
+            ultimo_resultado = {"nome": nome, "ig": whatsapp, "veredito": "SEM_WHATSAPP_FIXO", "via": "whatsapp"}
+            continue
 
         if not ainda_elegivel(cid):
             print(f"\n[{idx+1}/{len(schools)}] Pulando: {nome} ({whatsapp}) — status mudou no CRM durante a rodada (ex: marcado FORA).")
@@ -631,7 +668,8 @@ def main():
                                  etapa=f"pausa de segurança de {delay}s", ultimo=ultimo_resultado)
             time.sleep(delay)
 
-    print(f"\nProcessamento concluído. Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
+    print(f"\nProcessamento concluído. Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}"
+          + (f" · {fixos_ignorados} fixo(s) ignorado(s)" if fixos_ignorados else ""))
     if enviados_hoje(st) >= MAX_DAILY_SENDS:
         print("🛑 Teto diário atingido — novas execuções hoje serão bloqueadas.")
     # Sai com 4 quando tentou enviar e NENHUM envio foi confirmado: a fila
@@ -640,7 +678,8 @@ def main():
     fase = "concluido" if (enviados_confirmados > 0 or envios_tentados == 0) else "erro"
     erro = None if fase == "concluido" else "nenhum envio confirmado nesta rodada"
     escrever_estado_exec(rodando=False, fase=fase, etapa=None, lead=None,
-                         ultimo=ultimo_resultado, erro=erro)
+                         ultimo=ultimo_resultado, erro=erro,
+                         fixos_ignorados=fixos_ignorados)
     if fase == "erro":
         return EXIT_FALHA
     return EXIT_OK

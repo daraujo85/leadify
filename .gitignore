@@ -53,3 +53,7 @@ scripts/.bloco-*.txt
 
 # Sistema
 .DS_Store
+
+# Config local do Leadify e status da conferência de conta IG
+.leadify-config.json
+.ig-conta-status.json
