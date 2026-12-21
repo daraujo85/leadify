@@ -101,6 +101,178 @@ def resetar_seletores():
         SELECTORS_FILE.unlink()
 
 
+# ── seletores por perfil ────────────────────────────────────────────────────
+# O seletor global funciona em ~99% dos perfis. Nos que falham, o layout do
+# chat é diferente e o seletor global não casa — reprocessar o lead todo dia
+# não resolve nada (só queima tempo de teto).
+#
+# Guardar o seletor aprendido POR PERFIL resolve os dois lados:
+#   (a) o perfil problemático passa a ter o seletor certo, usado ANTES do global;
+#   (b) o seletor global NÃO é contaminado pelo layout de um perfil só (o global
+#       é o fallback de todo mundo).
+#
+# Formato no .selectors.json (o topo continua sendo o global, para não quebrar
+# o que já existe em disco):
+#   {"composer": "<seletor global>",
+#    "perfis": {"colegiocil": {"composer": "<seletor>", "falhas": 2}}}
+
+def _chave_perfil(handle):
+    """Chave normalizada do perfil (sem @, minúsculo)."""
+    return (handle or "").strip().lower().lstrip("@")
+
+
+def _ler_json_seletores():
+    """Conteúdo do .selectors.json ({} se ausente/corrompido)."""
+    if not SELECTORS_FILE.exists():
+        return {}
+    try:
+        dados = json.loads(SELECTORS_FILE.read_text())
+        return dados if isinstance(dados, dict) else {}
+    except Exception:
+        return {}
+
+
+def carregar_seletores_perfil(handle):
+    """Seletores aprendidos para UM perfil. {} se não houver."""
+    chave = _chave_perfil(handle)
+    if not chave:
+        return {}
+    perfis = _ler_json_seletores().get("perfis") or {}
+    alvo = perfis.get(chave) if isinstance(perfis, dict) else None
+    if not isinstance(alvo, dict):
+        return {}
+    return {k: v for k, v in alvo.items() if isinstance(v, str) and v.strip()}
+
+
+def salvar_selector_perfil(handle, passo, seletor):
+    """Grava o seletor aprendido para UM perfil, sem tocar no global."""
+    chave = _chave_perfil(handle)
+    if not chave or not seletor:
+        return
+    dados = _ler_json_seletores()
+    perfis = dados.get("perfis")
+    if not isinstance(perfis, dict):
+        perfis = {}
+    alvo = perfis.get(chave)
+    if not isinstance(alvo, dict):
+        alvo = {}
+    alvo[passo] = seletor
+    perfis[chave] = alvo
+    dados["perfis"] = perfis
+    tmp = SELECTORS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dados, ensure_ascii=False, indent=2))
+    tmp.replace(SELECTORS_FILE)
+
+
+def registrar_falha_perfil(handle):
+    """Conta mais uma falha de composer do perfil. Devolve o total.
+
+    Chamado pelo sender quando o composer não é encontrado: a contagem
+    diz quantas vezes o perfil já falhou, para o sender decidir se é hora de
+    parar de reprocessar (e marcar o lead no CRM).
+    """
+    chave = _chave_perfil(handle)
+    if not chave:
+        return 0
+    dados = _ler_json_seletores()
+    perfis = dados.get("perfis")
+    if not isinstance(perfis, dict):
+        perfis = {}
+    alvo = perfis.get(chave)
+    if not isinstance(alvo, dict):
+        alvo = {}
+    alvo["falhas"] = int(alvo.get("falhas") or 0) + 1
+    perfis[chave] = alvo
+    dados["perfis"] = perfis
+    tmp = SELECTORS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dados, ensure_ascii=False, indent=2))
+    tmp.replace(SELECTORS_FILE)
+    return alvo["falhas"]
+
+
+def falhas_perfil(handle):
+    """Quantas vezes o perfil já falhou no composer."""
+    chave = _chave_perfil(handle)
+    alvo = (_ler_json_seletores().get("perfis") or {}).get(chave) or {}
+    try:
+        return int(alvo.get("falhas") or 0)
+    except Exception:
+        return 0
+
+
+def decidir_status_sem_composer(watch):
+    """Classifica a falha do composer a partir das chamadas observadas.
+
+    `watch` é o que `HOOK_DETECTAR_THREAD` acumula em `window.__igWatch`:
+    pares [url, http_status] das chamadas /direct_v2/ da página.
+
+    - 4xx em create_group_thread  -> "DM_INDISPONIVEL"
+      O Instagram RECUSOU abrir a conversa: o DM não pode ser entregue a este
+      perfil. Re-tentar toda rodada não muda nada (só queima teto) e nenhum
+      seletor conserta — é recusa do servidor.
+    - qualquer outro caso         -> "COMPOSER_NAO_ENCONTRADO"
+      A thread abriu (200) e o elemento não casou: problema de DOM, que o
+      seletor por perfil pode recuperar.
+
+    Esta é a versão canônica em Python da mesma decisão tomada dentro do
+    script do browser-harness (que roda isolado e por isso repete a regra).
+    """
+    for item in watch or []:
+        try:
+            url, status = str(item[0]), int(item[1])
+        except Exception:
+            continue
+        if "create_group_thread" in url and status >= 400:
+            return "DM_INDISPONIVEL"
+    return "COMPOSER_NAO_ENCONTRADO"
+
+
+# Hook que observa as chamadas de Direct do Instagram (create_group_thread).
+# Serve para distinguir "o IG RECUSOU a thread" (403 — o DM não pode ser
+# entregue a este perfil) de "a thread abriu e o composer é que não casou"
+# (200 — problema de seletor, recuperável com seletor por perfil).
+# Sem essa distinção o sender trata os dois casos igual e reprocessa o lead
+# todo dia, queimando tempo de teto sem chance de sucesso.
+#
+# É uma EXPRESSÃO (IIFE): o harness avalia em Runtime.evaluate, então roda
+# no contexto da página sem depender de eval() (que o CSP do IG bloqueia).
+# Guarda pares [url, status] em window.__igWatch.
+HOOK_DETECTAR_THREAD = """
+(function () {
+  if (window.__igWatch) { return 0; }
+  window.__igWatch = [];
+  var push = function (u, s) {
+    try {
+      if (String(u).indexOf('/direct_v2/') >= 0) { window.__igWatch.push([String(u), s]); }
+    } catch (e) {}
+  };
+  var of = window.fetch;
+  if (typeof of === 'function') {
+    window.fetch = function () {
+      var args = arguments;
+      var url = '';
+      try { url = (args[0] && args[0].url) ? args[0].url : String(args[0]); } catch (e) {}
+      var p = of.apply(this, args);
+      return p.then(function (r) { push(url, r && r.status); return r; },
+                   function (e) { push(url, 0); throw e; });
+    };
+  }
+  var XO = XMLHttpRequest.prototype.open;
+  var XS = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (m, u) {
+    this.__igUrl = u;
+    return XO.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function () {
+    var xhr = this;
+    xhr.addEventListener('load', function () { push(xhr.__igUrl, xhr.status); });
+    return XS.apply(this, arguments);
+  };
+  return 1;
+})()
+"""
+
+
 # ── IA como nomeadora de seletor ────────────────────────────────────────────
 
 PROMPT = """Você recebe o HTML (resumido) de uma página do Instagram Web. Preciso de UM seletor CSS para localizar:
@@ -235,6 +407,25 @@ def _carregar_seletores(path_json):
         dados = {}
     return dados
 
+
+def _carregar_seletor_perfil(handle, passo, path_json):
+    """Seletor já aprendido para ESTE perfil ("" se nunca foi aprendido)."""
+    import json as _j
+    try:
+        dados = _j.loads(open(path_json).read())
+    except Exception:
+        return ""
+    if not isinstance(dados, dict):
+        return ""
+    perfis = dados.get("perfis")
+    if not isinstance(perfis, dict):
+        return ""
+    alvo = perfis.get(handle)
+    if not isinstance(alvo, dict):
+        return ""
+    sel = alvo.get(passo)
+    return sel if isinstance(sel, str) else ""
+
 def _aprender(passo, motivo, path_json):
     """Pede um seletor novo via IA (9router, combo claude-tudao) e salva.
     Devolve seletor ou None.
@@ -322,6 +513,35 @@ def _persistir_seletor(passo, sel, path_json):
         pass
 
 
+def _persistir_seletor_perfil(handle, passo, sel, path_json):
+    """Salva o seletor aprendido PARA UM PERFIL, sem tocar no global.
+
+    O seletor global é o fallback de todo mundo; se um layout só de um perfil
+    sobrescrever o global, os outros 99 perfis quebram. Por isso o aprendizado
+    fica por perfil, e o perfil usa o seu seletor ANTES do global.
+    """
+    import json as _j
+    try:
+        _dados = _j.loads(open(path_json).read())
+    except Exception:
+        _dados = {}
+    if not isinstance(_dados, dict):
+        _dados = {}
+    _perfis = _dados.get("perfis")
+    if not isinstance(_perfis, dict):
+        _perfis = {}
+    _alvo = _perfis.get(handle)
+    if not isinstance(_alvo, dict):
+        _alvo = {}
+    _alvo[passo] = sel
+    _perfis[handle] = _alvo
+    _dados["perfis"] = _perfis
+    try:
+        open(path_json, "w").write(_j.dumps(_dados, ensure_ascii=False, indent=2))
+    except Exception:
+        pass
+
+
 _PADRAO_SEL = {
     "botao_seguir": 'button, div[role="button"]',
     "botao_mensagem": 'button, div[role="button"]',
@@ -330,15 +550,24 @@ _PADRAO_SEL = {
 }
 
 
-def _achar(passo, seletores, path_json, timeout_ms=6000, opcional=False):
-    """Procura o elemento com polling até timeout_ms: seletor salvo -> padrão -> IA.
-    Passos opcionais (ex: botao_seguir quando já segue, botao_agora_nao quando
-    não há modal) não chamam IA nem sobrescrevem .selectors.json."""
+def _achar(passo, seletores, path_json, timeout_ms=6000, opcional=False, handle=None):
+    """Procura o elemento com polling até timeout_ms: seletor do perfil ->
+    seletor global salvo -> padrão -> IA.
+
+    Com `handle`, o seletor específico do perfil é testado ANTES do global e o
+    que a IA aprender é gravado POR PERFIL (não no global, que é fallback de
+    todo mundo). Passos opcionais (ex: botao_seguir quando já segue,
+    botao_agora_nao quando não há modal) não chamam IA nem sobrescrevem
+    .selectors.json.
+    """
     import time as _t
     textos = TEXTO_ESPERADO.get(passo)
     sel = seletores.get(passo)
     sel_padrao = _PADRAO_SEL.get(passo)
-    candidatos = [s for s in (sel, sel_padrao) if s]
+    sel_perfil = None
+    if handle:
+        sel_perfil = _carregar_seletor_perfil(handle, passo, path_json)
+    candidatos = [s for s in (sel_perfil, sel, sel_padrao) if s]
     prazo = _t.time() + max(0.0, (timeout_ms or 0) / 1000.0)
     while True:
         for cand in candidatos:
@@ -351,7 +580,10 @@ def _achar(passo, seletores, path_json, timeout_ms=6000, opcional=False):
         return False, sel, False
     novo = _aprender(passo, "seletor nao casou", path_json)
     if novo and _casa(novo, textos):
-        _persistir_seletor(passo, novo, path_json)
+        if handle:
+            _persistir_seletor_perfil(handle, passo, novo, path_json)
+        else:
+            _persistir_seletor(passo, novo, path_json)
         return True, novo, True
     return False, sel, False
 

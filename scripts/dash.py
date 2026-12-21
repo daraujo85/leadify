@@ -501,6 +501,30 @@ def _status_whatsapp():
                            "qr_url": qr_url})
     return _WPP_CACHE
 
+# ── conta Instagram esperada (configurada pelo admin) ─────────────────────
+# O dash NÃO roda browser-harness no GET (o Chrome é compartilhado e o poll
+# é a cada 4s): só lê o status gravado pelo sender/funil em
+# .ig-conta-status.json. Status de conta ANTIGA não vale após o admin trocar
+# a conta esperada (comparação por `esperada`).
+def _status_conta_instagram():
+    try:
+        import config_leadify
+        import conta_instagram
+        esperada = config_leadify.conta_instagram()
+        st = conta_instagram.ler_status()
+        verificada = bool(st) and st.get("esperada") == esperada
+        return {
+            "esperada": esperada,
+            "verificada": verificada,
+            "ok": bool(st.get("ok")) if verificada else True,
+            "status": st.get("status") if verificada else "nao_verificada",
+            "dica": (st.get("dica") or "") if verificada else "conta ainda não conferida — a próxima rodada confere",
+            "em": st.get("em") if verificada else None,
+        }
+    except Exception as e:
+        return {"esperada": "", "verificada": False, "ok": True,
+                "status": "erro", "dica": str(e)[:160], "em": None}
+
 # Status do CRM que significa "já entramos em contato com esse lead".
 # CONTATO_FEITO é gravado pelo sender depois de CONFIRMAR a entrega;
 # RESPONDEU é o lead que respondeu depois disso.
@@ -548,6 +572,14 @@ def _progresso_contato(por_id):
         "por_canal": por_canal,
     }
 
+
+def _fixos_wpp_ignorados():
+    try:
+        import whatsapp_direct_sender as _wpp
+        sem = _wpp.carregar_estado().get("sem_whatsapp") or {}
+        return {"ignorados": len(sem)}
+    except Exception:
+        return {"ignorados": 0}
 
 def status_contato():
     """Monta o bloco 'contato' consumido pelo painel de Iniciar Contato.
@@ -598,6 +630,10 @@ def status_contato():
         # sessão do WhatsApp: se estiver fora, o painel avisa em voz alta
         # (pedido do Diego 09/12/2026)
         "whatsapp_sessao": _status_whatsapp(),
+        # conta Instagram configurada pelo admin + status da última conferência
+        "instagram_conta": _status_conta_instagram(),
+        # fixos BR ignorados (sem WhatsApp) — sender registra em sem_whatsapp
+        "whatsapp_sem_numero": _fixos_wpp_ignorados(),
         # canais que rodaram sem conseguir contatar ninguém (bug de
         # 08/12/2026: antes entravam como "concluídos")
         "canais_concluidos": st.get("canais_concluidos") or [],
@@ -1311,6 +1347,9 @@ function painelContatoHtml() {
   const env = c.enviados_hoje || { email: 0, instagram: 0, whatsapp: 0 };
   const tetos = c.tetos || { email: 30, instagram: 15, whatsapp: 5 };
   const rodando = !!c.rodando;
+  const igConta = c.instagram_conta || {};
+  const igContaOk = !(igConta.verificada && igConta.ok === false);
+  const semNum = (c.whatsapp_sem_numero && c.whatsapp_sem_numero.ignorados) || 0;
 
   // Detalhe ao vivo da execução (qual escola, etapa, progresso, último
   // resultado) — escrito por email/ig/whatsapp_direct_sender.py em
@@ -1351,6 +1390,12 @@ function painelContatoHtml() {
     const alertaWpp = (chave === "whatsapp" && !wppOk)
       ? `<span class="canal-alerta" title="${esc(wppSess.dica || "sessão fora do ar")}">${ic("help")} sessão fora do ar</span>`
       : "";
+    const alertaIg = (chave === "instagram" && !igContaOk)
+      ? `<span class="canal-alerta" title="${esc(igConta.dica || "conta logada não confere")}">${ic("help")} conta não confere</span>`
+      : "";
+    const chipFixos = (chave === "whatsapp" && semNum)
+      ? `<span class="canal-alerta" title="Números fixos BR não têm WhatsApp — ignorados e não retentados">${ic("phone")} ${fmt(semNum)} fixo(s) ignorado(s)</span>`
+      : "";
     return `
     <div class="canal-box ${contatoCanaisSel[chave] ? 'ativo' : ''}">
       <div class="canal-info">
@@ -1361,7 +1406,7 @@ function painelContatoHtml() {
         <span class="canal-stats">
           <b>${fmt(pend[chave])}</b> pendentes · <b>${fmt(env[chave])}/${fmt(tetos[chave])}</b> hoje
         </span>
-        ${alertaWpp}
+        ${alertaWpp}${alertaIg}${chipFixos}
       </div>
       <div class="canal-limite-wrap">
         <label>Teto do dia</label>
@@ -1386,6 +1431,26 @@ function painelContatoHtml() {
         <div class="wpp-aviso-detalhe">status=${esc(wppSess.status || "?")} · ${esc(wppSess.dica || "sessão fora do ar")}</div>
         ${wppSess.qr_url ? `<a class="wpp-aviso-link" href="${esc(wppSess.qr_url)}" target="_blank" rel="noopener">Reconectar escaneando o QR ↗</a>` : ""}
       </div>
+    </div>`;
+
+  // ── conta Instagram: logada ≠ configurada tem que ser OBVIO ───────────
+  const igContaAvisoHtml = igContaOk ? "" : `
+    <div class="wpp-aviso">
+      <span class="wpp-aviso-ico">${ic("ig")}</span>
+      <div class="wpp-aviso-corpo">
+        <b>Instagram — a conta logada no Chrome não confere — nada será enviado por DM</b>
+        <div class="wpp-aviso-detalhe">esperada: @${esc(igConta.esperada || "?")} · status=${esc(igConta.status || "?")} · ${esc(igConta.dica || "")}</div>
+      </div>
+    </div>`;
+
+  const igContaConfigHtml = `
+    <div class="contato-config">
+      <label class="canal-toggle-label" for="ig-conta-input">${ic("ig")} Conta Instagram esperada</label>
+      <input id="ig-conta-input" value="${esc(igConta.esperada || "")}" placeholder="ex: devsyncoficial" autocomplete="off"/>
+      <button class="btn" id="btn-ig-conta-salvar">Salvar</button>
+      <span class="h" title="Última conferência da conta logada no Chrome">${igConta.verificada
+        ? (igConta.ok ? "✓ confere" : "✗ não confere") + (igConta.em ? " (" + esc(String(igConta.em).slice(11, 16)) + ")" : "")
+        : "não conferida ainda"}</span>
     </div>`;
 
   // ── progresso do contato (pedido do Diego 08/12/2026) ──────────────────
@@ -1474,6 +1539,8 @@ function painelContatoHtml() {
       </div>
 
       ${wppAvisoHtml}
+      ${igContaAvisoHtml}
+      ${igContaConfigHtml}
       ${progressoHtml}
       ${enviosHtml}
       ${canaisStatusHtml}
@@ -1915,11 +1982,41 @@ function render() {
       }
     }
 
+    // Conta Instagram logada não confere com a configurada: bloqueia DM
+    if (contatoCanaisSel.instagram) {
+      const ic = (D.contato && D.contato.instagram_conta) || {};
+      if (ic.verificada && ic.ok === false) {
+        const detalhe = `esperada: @${ic.esperada || "?"}\n${ic.dica || ""}`;
+        const soIg = !contatoCanaisSel.email && !contatoCanaisSel.whatsapp;
+        if (soIg) {
+          alert("Conta Instagram não confere — nada seria enviado.\n\n" + detalhe);
+          return;
+        }
+        if (!confirm("Conta Instagram não confere — nada será enviado por DM.\n\n"
+          + detalhe + "\n\nOs outros canais continuam normalmente.\n\nEnviar mesmo assim?")) {
+          return;
+        }
+      }
+    }
+
     $("#btn-contato-iniciar")?.setAttribute("disabled", "");
     try {
       await fetch("/api/contato", { method: "POST",
         headers: {"Content-Type":"application/json"},
         body: JSON.stringify({ acao: "iniciar", canais, limites }) });
+    } finally { await carregar(); render(); }
+  });
+
+  $("#btn-ig-conta-salvar")?.addEventListener("click", async () => {
+    const inp = $("#ig-conta-input");
+    const conta = (inp?.value || "").trim();
+    if (!conta) return;
+    try {
+      const r = await fetch("/api/config", { method: "POST",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ instagram_conta: conta }) });
+      const j = await r.json().catch(() => ({}));
+      if (!j.ok && j.erro) alert(j.erro);
     } finally { await carregar(); render(); }
   });
 
@@ -2476,6 +2573,8 @@ HTML = """<!doctype html>
   .mapa-sem-chip b{color:var(--cream);font-weight:650;font-variant-numeric:tabular-nums}
   @media(max-width:768px){ .mapa-grid{grid-template-columns:1fr} }
 
+  .contato-config{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 4px;font-size:12px}
+  .contato-config input{background:#111;border:1px solid #333;border-radius:6px;color:#fafafa;padding:5px 8px;font-size:12px;width:180px}
   /* ==================== painel de contato (e-mail/instagram/whatsapp) ==================== */
   .contato-painel{background:var(--card);border:1px solid var(--line);border-radius:9px;
                   padding:16px 18px;margin-bottom:20px}
@@ -2924,6 +3023,29 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             self._json({"ok": False, "erro": "ação desconhecida"}, 400); return
+
+        if rota == "/api/config":
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                corpo = json.loads(self.rfile.read(n).decode() or "{}")
+            except Exception:
+                self._json({"ok": False, "erro": "payload inválido"}, 400); return
+            if "instagram_conta" not in corpo:
+                self._json({"ok": False, "erro": "campo esperado: instagram_conta"}, 400); return
+            import config_leadify
+            conta = config_leadify.normalizar_conta(corpo.get("instagram_conta"))
+            if not conta:
+                self._json({"ok": False,
+                            "erro": "conta inválida (use só letras, números, ponto e _ — 2 a 30 chars)"}, 400)
+                return
+            config_leadify.salvar(instagram_conta=conta)
+            # invalida o status antigo: força conferir de novo antes de enviar
+            try:
+                (AQUI / ".ig-conta-status.json").unlink()
+            except FileNotFoundError:
+                pass
+            self._json({"ok": True, "instagram_conta": conta})
+            return
 
         if rota == "/api/funil":
             try:

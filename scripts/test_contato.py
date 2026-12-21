@@ -604,3 +604,202 @@ def test_selector_healer_ev_usa_queryselectorall_e_polling(tmp_path):
     assert ticks["n"] >= 2
     assert ia_calls == []
 
+
+
+# ───────── seletor POR PERFIL + decisão 403 vs seletor (09/12/2026) ─────────
+
+def test_seletor_por_perfil_isola_o_global(tmp_path, monkeypatch):
+    """O layout de UM perfil não pode contaminar o seletor global (que é o
+    fallback de todos os outros). O aprendizado por perfil fica em
+    .selectors.json["perfis"][handle], o global continua no topo do arquivo."""
+    import scripts.selector_healer as sh
+
+    sel_file = tmp_path / "selectors.json"
+    sel_file.write_text(json.dumps({"composer": "GLOBAL"}))
+    monkeypatch.setattr(sh, "SELECTORS_FILE", sel_file)
+
+    # sem seletor de perfil ainda
+    assert sh.carregar_seletores_perfil("colegiocil") == {}
+
+    sh.salvar_selector_perfil("@ColegioCIL", "composer", 'div[role="textbox"]')
+    # normaliza handle (@ e caixa) e não toca no global
+    assert sh.carregar_seletores_perfil("colegiocil") == {"composer": 'div[role="textbox"]'}
+    dados = json.loads(sel_file.read_text())
+    assert dados["composer"] == "GLOBAL", "o seletor global não pode ser sobrescrito"
+    assert dados["perfis"]["colegiocil"]["composer"] == 'div[role="textbox"]'
+
+    # outro perfil não vê nada
+    assert sh.carregar_seletores_perfil("outroperfil") == {}
+
+
+def test_carregar_seletores_global_ignora_a_chave_perfis(tmp_path, monkeypatch):
+    """carregar_seletores() (usada pelo sender) tem que devolver só strings de
+    passo — a sub-chave "perfis" é um dict e não pode entrar como seletor."""
+    import scripts.selector_healer as sh
+
+    sel_file = tmp_path / "selectors.json"
+    sel_file.write_text(json.dumps({
+        "composer": "GLOBAL",
+        "perfis": {"colegiocil": {"composer": "POR_PERFIL"}},
+    }))
+    monkeypatch.setattr(sh, "SELECTORS_FILE", sel_file)
+    sel = sh.carregar_seletores()
+    assert sel["composer"] == "GLOBAL"
+    assert "perfis" not in sel
+
+
+def test_contagem_de_falhas_do_perfil(tmp_path, monkeypatch):
+    """Falhas do composer são contadas por perfil, para o sender decidir
+    quando parar de reprocessar o lead."""
+    import scripts.selector_healer as sh
+
+    sel_file = tmp_path / "selectors.json"
+    sel_file.write_text("{}")
+    monkeypatch.setattr(sh, "SELECTORS_FILE", sel_file)
+
+    assert sh.falhas_perfil("colegiocil") == 0
+    assert sh.registrar_falha_perfil("colegiocil") == 1
+    assert sh.registrar_falha_perfil("colegiocil") == 2
+    assert sh.falhas_perfil("colegiocil") == 2
+    assert sh.falhas_perfil("outroperfil") == 0
+
+
+def test_achar_usa_seletor_do_perfil_antes_do_global(tmp_path):
+    """_achar(handle=...) tem que testar o seletor do perfil ANTES do global."""
+    from scripts.selector_healer import BLOCO_BROWSER, TEXTO_ESPERADO
+
+    ns = {"json": json, "TEXTO_ESPERADO": {k: list(v) for k, v in TEXTO_ESPERADO.items()}}
+    exec(BLOCO_BROWSER, ns)
+
+    sel_file = tmp_path / "selectors.json"
+    sel_file.write_text(json.dumps({
+        "composer": "GLOBAL",
+        "perfis": {"colegiocil": {"composer": "POR_PERFIL"}},
+    }))
+
+    testados = []
+
+    def _js(script):
+        # registra qual seletor foi consultado e só casa com o do perfil
+        if "POR_PERFIL" in script:
+            testados.append("POR_PERFIL")
+            return True
+        if "GLOBAL" in script:
+            testados.append("GLOBAL")
+        return False
+
+    ns["js"] = _js
+    ok, sel, novo = ns["_achar"]("composer", {"composer": "GLOBAL"}, str(sel_file),
+                                 timeout_ms=0, handle="colegiocil")
+    assert ok is True and sel == "POR_PERFIL" and novo is False
+    assert testados and testados[0] == "POR_PERFIL", f"ordem errada: {testados}"
+
+
+def test_decisao_403_vs_seletor():
+    """O sinal de rede separa os dois casos:
+    - IG recusou a thread (4xx em create_group_thread) -> DM_INDISPONIVEL
+    - thread abriu (200) e o composer não casou          -> COMPOSER_NAO_ENCONTRADO
+    Simula window.__igWatch sem browser."""
+    from scripts.selector_healer import decidir_status_sem_composer as decidir
+
+    # @colegiocil real: 403 (error_code 1404006)
+    assert decidir([["https://www.instagram.com/api/v1/direct_v2/create_group_thread/", 403]]) == "DM_INDISPONIVEL"
+    # perfil que funciona: 200 -> problema é seletor
+    assert decidir([["/api/v1/direct_v2/create_group_thread/", 200]]) == "COMPOSER_NAO_ENCONTRADO"
+    # nada observado -> trata como seletor (não pune sem evidência)
+    assert decidir([]) == "COMPOSER_NAO_ENCONTRADO"
+    assert decidir(None) == "COMPOSER_NAO_ENCONTRADO"
+    # chamada irrelevante não decide nada
+    assert decidir([["/api/v1/direct_v2/inbox/", 500]]) == "COMPOSER_NAO_ENCONTRADO"
+    # 4xx em outro endpoint do direct não é recusa de thread
+    assert decidir([["/api/v1/direct_v2/create_group_thread/", 199]]) == "COMPOSER_NAO_ENCONTRADO"
+    # entradas malformadas não derrubam
+    assert decidir([None, ["x", "abc"], ["/api/v1/direct_v2/create_group_thread/", 400]]) == "DM_INDISPONIVEL"
+
+
+def test_sender_marca_dm_indisponivel_apos_falhas_repetidas(monkeypatch):
+    """COMPOSER_NAO_ENCONTRADO repetido (sem recusa do IG) tem que sair da
+    fila do Instagram depois do limiar — via DM_INDISPONIVEL, que não tira o
+    lead de WhatsApp/e-mail."""
+    import scripts.ig_direct_sender as ig
+
+    assert ig.COMPOSER_FALHAS_ATE_INDISPONIVEL >= 1
+    # a regra de status do CRM: DM_INDISPONIVEL bloqueia só o Instagram
+    from scripts.sync_schools_crm import status_elegivel
+    assert status_elegivel("DM_INDISPONIVEL", "instagram") is False
+    assert status_elegivel("DM_INDISPONIVEL", "whatsapp") is True
+    # e o lead não some do filtro do funil: o filtro real do CRM (não o
+    # exemplo no docstring) tem que listar DM_INDISPONIVEL.
+    src = (SCRIPTS / "sync_schools_crm.py").read_text(encoding="utf-8")
+    filtros = [c.split("]")[0] for c in src.split("statusProspeccao[in]:[")[1:]]
+    assert any("DM_INDISPONIVEL" in f for f in filtros), filtros
+
+
+# ───────────── config local + conta Instagram esperada (21/12/2026) ─────────
+
+def test_config_leadify_default_salvar_e_preservar(tmp_path, monkeypatch):
+    cfg = _carregar("config_leadify")
+    monkeypatch.setattr(cfg, "CONFIG_FILE", tmp_path / "cfg.json")
+    assert cfg.conta_instagram() == "devsyncoficial"
+    cfg.salvar(instagram_conta="@DevSync_Oficial", outro_campo=1)
+    assert cfg.conta_instagram() == "devsync_oficial"
+    cfg.salvar(instagram_conta="nova.conta")
+    assert cfg.carregar().get("outro_campo") == 1
+    assert cfg.normalizar_conta("@Abc") == "abc"
+    assert cfg.normalizar_conta("") == ""
+    assert cfg.normalizar_conta("a b") == ""
+
+
+def test_conta_instagram_classificar():
+    ci = _carregar("conta_instagram")
+    assert ci.classificar({"login": False, "edit": True}, "x")["status"] == "ok"
+    assert ci.classificar({"login": True, "edit": False}, "x")["status"] == "deslogado"
+    r = ci.classificar({"login": False, "edit": False}, "x")
+    assert r["ok"] is False and r["status"] == "outra_conta" and "x" in r["dica"]
+
+
+def test_eh_fixo_br_e_get_pending_registra_sem_whatsapp(wpp, monkeypatch):
+    assert wpp.eh_fixo_br("+552225228089") is True
+    assert wpp.eh_fixo_br("+5522998015948") is False
+    assert wpp.eh_fixo_br("593962044567") is False
+
+    monkeypatch.setattr(wpp, "listar_companys_elegiveis", lambda *a, **k: [
+        {"id": "fixo", "name": "Fixo", "whatsappContato": "+552225228089", "statusProspeccao": "APROVADO"},
+        {"id": "cel", "name": "Cel", "whatsappContato": "+5522998015948", "statusProspeccao": "APROVADO"},
+    ])
+    st = {"historico": {}, "sem_whatsapp": {}}
+    pend = wpp.get_pending_schools(limit=10, st=st)
+    assert [c["id"] for c in pend] == ["cel"]
+    assert "fixo" in st["sem_whatsapp"]
+    # volta a rodar: fixo já está em sem_whatsapp e não reaparece
+    pend2 = wpp.get_pending_schools(limit=10, st=st)
+    assert [c["id"] for c in pend2] == ["cel"]
+
+
+def test_ainda_elegivel_usa_status_elegivel_por_canal(wpp, monkeypatch):
+    monkeypatch.setattr(wpp, "api", lambda *a, **k: {"data": {"c": {"statusProspeccao": "CONTATO_INDICADO"}}})
+    assert wpp.ainda_elegivel("c") is True
+    monkeypatch.setattr(wpp, "api", lambda *a, **k: {"data": {"c": {"statusProspeccao": "DM_INDISPONIVEL"}}})
+    assert wpp.ainda_elegivel("c") is True
+    monkeypatch.setattr(wpp, "api", lambda *a, **k: {"data": {"c": {"statusProspeccao": "CONTATO_FEITO"}}})
+    assert wpp.ainda_elegivel("c") is False
+
+
+def test_status_conta_instagram_status_antigo_nao_vale(tmp_path, monkeypatch):
+    """Admin trocou a conta esperada: o status gravado para a conta ANTIGA
+    não pode continuar valendo como ok (Review Focus)."""
+    sys.path.insert(0, str(SCRIPTS))
+    import config_leadify as cfg
+    import conta_instagram as ci
+    monkeypatch.setattr(cfg, "CONFIG_FILE", tmp_path / "cfg.json")
+    monkeypatch.setattr(ci, "STATUS_FILE", tmp_path / "status.json")
+    ci.STATUS_FILE.write_text(json.dumps({"ok": False, "status": "outra_conta",
+                                          "esperada": "devsyncoficial", "dica": "x"}))
+    import scripts.dash as dash
+    r = dash._status_conta_instagram()
+    assert r["esperada"] == "devsyncoficial" and r["verificada"] is True and r["ok"] is False
+    cfg.salvar(instagram_conta="outraconta")
+    r2 = dash._status_conta_instagram()
+    assert r2["esperada"] == "outraconta"
+    assert r2["verificada"] is False
+    assert r2["ok"] is True, "status da conta antiga não pode bloquear a nova conta"

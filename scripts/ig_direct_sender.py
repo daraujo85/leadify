@@ -15,6 +15,7 @@ from pathlib import Path
 # Adiciona o diretório atual ao path para importar sync_schools_crm
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.sync_schools_crm import PROJECT_ID, api, eh_cidade_hispana, listar_companies, listar_companys_elegiveis, status_elegivel
+from scripts.selector_healer import registrar_falha_perfil, falhas_perfil
 
 MAX_DAILY_SENDS = int(os.environ.get("IG_MAX_DAILY_SENDS_OVERRIDE") or 30)
 
@@ -30,6 +31,13 @@ EXIT_FALHA = 4       # falha operacional: nada foi confirmado
 
 MIN_DELAY_SECONDS = 180
 MAX_DELAY_SECONDS = 300
+
+# Quantas vezes o composer pode falhar sem o IG recusar a thread antes de o
+# lead sair da fila do Instagram. 1 = qualquer falha (agressivo: um cold-start
+# isolado marcaria o lead para sempre); 2 = dá uma segunda chance numa rodada
+# seguinte. O 403 do create_group_thread NÃO usa este limiar — é recusa
+# definitiva e marca na primeira.
+COMPOSER_FALHAS_ATE_INDISPONIVEL = 2
 
 # Horário comercial: evita atividade em horário suspeito (flag --fora-de-hora fura).
 HORA_INICIO, HORA_FIM = 8, 23
@@ -170,8 +178,6 @@ def get_pending_schools(limit=5, st=None):
     return pending[:limit]
 
 
-_STATUS_ELEGIVEL = (None, "", "PENDENTE", "NOVO", "APROVADO")
-
 
 def ainda_elegivel(cid):
     """
@@ -189,7 +195,7 @@ def ainda_elegivel(cid):
     try:
         atual = api("GET", f"/companies/{cid}")
         dados = next(iter(atual.get("data", {}).values()), {}) or {}
-        return dados.get("statusProspeccao") in _STATUS_ELEGIVEL
+        return status_elegivel(dados.get("statusProspeccao"), "instagram")
     except Exception:
         # Falha de rede/CRM: não bloqueia a execução por uma falha transitória,
         # mas também não é garantia — só o melhor esforço.
@@ -228,7 +234,8 @@ def send_direct_to_profile(instagram_handle, message_text, dry_run=False):
     A IA nunca clica nem digita: só responde qual seletor CSS localiza o elemento.
     """
     from scripts.selector_healer import (
-        carregar_seletores, BLOCO_BROWSER, SELECTORS_FILE, TEXTO_ESPERADO)
+        carregar_seletores, BLOCO_BROWSER, SELECTORS_FILE, TEXTO_ESPERADO,
+        HOOK_DETECTAR_THREAD)
 
     seletores = carregar_seletores()
     script = f'''
@@ -240,6 +247,7 @@ dry_run = {dry_run!r}
 SELECTORS_PATH = {json.dumps(str(SELECTORS_FILE))}
 SEL = {json.dumps(seletores)}
 TEXTO_ESPERADO = {json.dumps({k: list(v) for k, v in TEXTO_ESPERADO.items()}, ensure_ascii=False)}
+HOOK_DETECTAR_THREAD = {json.dumps(HOOK_DETECTAR_THREAD)}
 
 {BLOCO_BROWSER}
 
@@ -255,6 +263,16 @@ try:
     wait_for_load()
     time.sleep(3)
 
+    # 0. espia as chamadas de Direct ANTES de clicar em "Enviar mensagem".
+    # O IG abre a thread com create_group_thread; quando esse POST volta 4xx,
+    # o DM NÃO é entregável a este perfil (recusa do servidor, não seletor).
+    # Sem esse sinal o sender confunde "o IG recusou" com "meu seletor está
+    # errado" e reprocessa o lead todo dia, queimando tempo de teto.
+    try:
+        js(HOOK_DETECTAR_THREAD)
+    except Exception:
+        pass
+
     # 1. perfil existe? (determinístico — sem IA)
     not_found = js("""(() => {{
         const h2 = document.querySelector('h2');
@@ -267,7 +285,7 @@ try:
 
     # 2. seguir (opcional — ausência não é erro; opcional=True evita chamar IA
     # e corromper .selectors.json quando já seguimos o perfil)
-    ok, sel, novo = _achar("botao_seguir", SEL, SELECTORS_PATH, timeout_ms=1000, opcional=True)
+    ok, sel, novo = _achar("botao_seguir", SEL, SELECTORS_PATH, timeout_ms=1000, opcional=True, handle=handle)
     if ok:
         _usar("botao_seguir", (ok, sel, novo))
         SEL["botao_seguir"] = sel
@@ -312,7 +330,7 @@ try:
     time.sleep(3)  # dá tempo inicial da conversa abrir antes do polling
 
     # 4. modal de notificações (opcional — não chama IA quando ausente)
-    ok, sel, novo = _achar("botao_agora_nao", SEL, SELECTORS_PATH, timeout_ms=1000, opcional=True)
+    ok, sel, novo = _achar("botao_agora_nao", SEL, SELECTORS_PATH, timeout_ms=1000, opcional=True, handle=handle)
     if ok:
         _usar("botao_agora_nao", (ok, sel, novo))
         SEL["botao_agora_nao"] = sel
@@ -321,7 +339,7 @@ try:
 
     # 5. composer (obrigatório — com polling de 8s e 2ª tentativa de clique no
     # botão "Enviar mensagem" para absorver cold-start do bundle Direct no [1/30])
-    ok, sel, novo = _achar("composer", SEL, SELECTORS_PATH, timeout_ms=8000)
+    ok, sel, novo = _achar("composer", SEL, SELECTORS_PATH, timeout_ms=8000, handle=handle)
     if not ok:
         coords_retry = _coords_botao_msg()
         if coords_retry:
@@ -330,9 +348,31 @@ try:
             cdp("Input.dispatchMouseEvent", type="mouseReleased",
                 x=coords_retry["x"], y=coords_retry["y"], button="left", clickCount=1)
             time.sleep(2)
-            ok, sel, novo = _achar("composer", SEL, SELECTORS_PATH, timeout_ms=8000)
+            ok, sel, novo = _achar("composer", SEL, SELECTORS_PATH, timeout_ms=8000, handle=handle)
     if not ok or not _usar("composer", (ok, sel, novo)):
-        out["status"] = "COMPOSER_NAO_ENCONTRADO"
+        # Antes de culpar o seletor, olha a rede: se o IG RECUSOU a thread
+        # (4xx em create_group_thread), o DM não é entregável a este perfil
+        # e re-tentar todo dia não muda nada. Nesse caso reporta
+        # DM_INDISPONIVEL — status que o sincronizador do CRM já trata como
+        # bloqueio SÓ do Instagram (o lead continua elegível a WhatsApp/e-mail).
+        try:
+            watch = js("window.__igWatch") or []
+        except Exception:
+            watch = []
+        recusado = False
+        for _it in watch:
+            try:
+                if "create_group_thread" in str(_it[0]) and int(_it[1]) >= 400:
+                    recusado = True
+                    break
+            except Exception:
+                continue
+        if recusado:
+            out["status"] = "DM_INDISPONIVEL"
+            out["motivo"] = "create_group_thread recusou a thread (4xx)"
+        else:
+            out["status"] = "COMPOSER_NAO_ENCONTRADO"
+            out["watch"] = watch
         print(json.dumps(out)); close_tab(); exit(0)
     SEL["composer"] = sel
     if novo: marca_aprendido("composer")
@@ -391,7 +431,8 @@ def main():
     parser.add_argument("--fora-de-hora", action="store_true", help="Permite rodar fora da janela de envio (9h-23h)")
     args = parser.parse_args()
 
-    print(f"=== Disparador de Directs Instagram (@devsyncoficial) ===")
+    import config_leadify
+    print(f"=== Disparador de Directs Instagram (@{config_leadify.conta_instagram()}) ===")
     print(f"Modo: {'DRY-RUN (Simulação)' if args.dry_run else 'PRODUÇÃO (Envio Real)'}")
 
     st = carregar_estado()
@@ -407,6 +448,19 @@ def main():
             print(f"⚠️  {motivo} — prosseguindo por --fora-de-hora")
 
     print(f"Enviados hoje: {enviados_hoje(st)}/{MAX_DAILY_SENDS}")
+
+    if not args.dry_run:
+        # a conta logada no Chrome precisa ser a configurada pelo admin —
+        # senão os DMs saem pelo perfil errado (21/12/2026)
+        import conta_instagram
+        r = conta_instagram.verificar()
+        if not r.get("ok"):
+            motivo = f"conta Instagram não confere — {r.get('dica') or r.get('status')}"
+            print(f"🛑 {motivo}")
+            escrever_estado_exec(rodando=False, fase="bloqueado", erro=motivo,
+                                 etapa=None, lead=None, indice=0, total=0)
+            return EXIT_FALHA
+        print(f"  ✅ Conta Instagram confere: @{r.get('esperada')}")
 
     schools = get_pending_schools(limit=args.limit, st=st)
     if not schools:
@@ -479,20 +533,48 @@ def main():
                 print(f"  [DRY-RUN] Manteria status PENDENTE no CRM.")
             ultimo_resultado = {"nome": nome, "ig": ig, "veredito": "ENVIADO", "via": "instagram"}
         else:
-            if res.get("status") in ("DM_INDISPONIVEL", "PERFIL_INEXISTENTE"):
+            trecho = res.get("status") or "FALHOU"
+            if trecho in ("DM_INDISPONIVEL", "PERFIL_INEXISTENTE"):
                 if not args.dry_run:
                     try:
                         api("PATCH", f"/companies/{cid}", {
-                            "statusProspeccao": res["status"]
+                            "statusProspeccao": trecho
                         })
                     except Exception as e:
                         # CRM fora do ar (5xx/530/tunel caiu) nao pode
                         # matar o sender no meio da rodada (bug de
                         # 09/12/2026: o PATCH do DM_INDISPONIVEL era o
                         # unico desprotegido e derrubou a rodada).
-                        print(f"  ⚠️ Não conseguiu marcar {res['status']} no CRM: {str(e)[:100]}")
-                print(f"  ⚠️ Marcado como {res['status']} no CRM.")
-            ultimo_resultado = {"nome": nome, "ig": ig, "veredito": res.get("status") or "FALHOU", "via": "instagram"}
+                        print(f"  ⚠️ Não conseguiu marcar {trecho} no CRM: {str(e)[:100]}")
+                print(f"  ⚠️ Marcado como {trecho} no CRM.")
+            elif trecho == "COMPOSER_NAO_ENCONTRADO":
+                # O composer não abriu e o IG NÃO recusou a thread: é falha
+                # de DOM/ambiente. Uma vez é acaso (cold start); repetir em
+                # toda rodada só queima tempo de teto. Conta por perfil e,
+                # a partir de COMPOSER_FALHAS_ATE_INDISPONIVEL, marca
+                # DM_INDISPONIVEL no CRM — mesmo status que o sync já trata
+                # como "não contatado, não retentável pelo Instagram", sem
+                # tirar o lead de WhatsApp/e-mail.
+                try:
+                    n_falhas = registrar_falha_perfil(ig)
+                except Exception:
+                    n_falhas = 0
+                print(f"  ⚠️ Composer não abriu (@{ig}), falha {n_falhas}/{COMPOSER_FALHAS_ATE_INDISPONIVEL} "
+                      f"— não houve recusa do IG, provável seletor/ambiente.")
+                if n_falhas >= COMPOSER_FALHAS_ATE_INDISPONIVEL:
+                    if not args.dry_run:
+                        try:
+                            api("PATCH", f"/companies/{cid}", {
+                                "statusProspeccao": "DM_INDISPONIVEL",
+                                "observacoes": (f"Composer do Instagram não abriu após "
+                                                f"{n_falhas} tentativas (@{ig}) — "
+                                                f"não retentar pelo Instagram")
+                            })
+                        except Exception as e:
+                            print(f"  ⚠️ Não conseguiu marcar DM_INDISPONIVEL no CRM: {str(e)[:100]}")
+                    print(f"  ⛔ Após {n_falhas} falhas, lead sai da fila do Instagram (DM_INDISPONIVEL).")
+                    trecho = "COMPOSER_NAO_ENCONTRADO_ESGOTADO"
+            ultimo_resultado = {"nome": nome, "ig": ig, "veredito": trecho, "via": "instagram"}
 
         # Delay humano entre envios se houver mais de um e não for dry-run
         if idx < len(schools) - 1 and not args.dry_run:

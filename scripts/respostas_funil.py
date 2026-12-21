@@ -372,6 +372,12 @@ def _enviar_aprovado(company_id, por_id, pend, texto_final, dry_run=False):
             disparados.append("instagram")
         else:
             try:
+                import conta_instagram
+                r = conta_instagram.verificar()
+                if not r.get("ok"):
+                    print(f"   🛑 conta Instagram não confere — {r.get('dica')}; nada enviado",
+                          file=sys.stderr)
+                    return disparados
                 import ig_direct_sender as igs
                 res = igs.send_direct_to_profile(handle, texto_final)
                 if res.get("success"):

@@ -382,9 +382,12 @@ def contar_pendentes() -> Dict[str, int]:
         if ig and ig != "-" and cid not in contatados["instagram"] and cid not in contatados["todos"]:
             pendentes["instagram"] += 1
 
-        # WhatsApp pendente
+        # WhatsApp pendente — fixo BR (sem WhatsApp) e os já registrados em
+        # sem_whatsapp pelo sender não contam (não serão retentados).
         if whatsapp and cid not in contatados["whatsapp"] and cid not in contatados["todos"]:
-            pendentes["whatsapp"] += 1
+            sem_wpp = _wa_mod.carregar_estado().get("sem_whatsapp") or {}
+            if cid not in sem_wpp and not _wa_mod.eh_fixo_br(whatsapp):
+                pendentes["whatsapp"] += 1
 
     return pendentes
 
