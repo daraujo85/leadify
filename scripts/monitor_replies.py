@@ -278,9 +278,8 @@ print(json.dumps(out, ensure_ascii=False))
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
 def get_contacted_schools():
-    filt = f'projetoId[eq]:"{PROJECT_ID}"'
-    res = api("GET", f"/companies?filter={filt}&limit=100")
-    companies = res.get("data", {}).get("companies", [])
+    from scripts.sync_schools_crm import listar_companies
+    companies = listar_companies(PROJECT_ID, limite=200)   # paginado (>200)
     return {c["instagramContato"].lower(): c for c in companies if c.get("instagramContato") and c.get("statusProspeccao") == "CONTATO_FEITO"}
 
 

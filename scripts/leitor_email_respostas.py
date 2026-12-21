@@ -178,14 +178,12 @@ def ler_respostas_email(desde_ts: float, emails_conhecidos: dict) -> list:
 def emails_conhecidos_do_crm() -> dict:
     """email_lower -> company_id, para leads já contatados via e-mail."""
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from scripts.sync_schools_crm import api, PROJECT_ID
-    filt = f'projetoId[eq]:"{PROJECT_ID}"'
+    from scripts.sync_schools_crm import listar_companies, PROJECT_ID
     try:
-        res = api("GET", f"/companies?filter={filt}&limit=300")
+        companies = listar_companies(PROJECT_ID, limite=200)   # paginado (>200)
     except Exception as e:
         print(f"⚠️  Falha ao ler o CRM: {e}", file=sys.stderr)
         return {}
-    companies = res.get("data", {}).get("companies", [])
     mapa = {}
     for c in companies:
         email_addr = (c.get("emailContato") or "").strip().lower()

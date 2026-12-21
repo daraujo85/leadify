@@ -32,7 +32,7 @@ RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 sys.path.insert(0, str(RAIZ / "scripts"))
 
-from scripts.sync_schools_crm import api, PROJECT_ID
+from scripts.sync_schools_crm import api, listar_companies, PROJECT_ID
 from scripts.classificador_resposta import classificar_resposta
 from scripts.funil_interacoes import registrar_interacao, contato_atual, ja_processado
 from scripts import agente_bant
@@ -72,9 +72,11 @@ def _indice_avanco(status):
 
 
 def _companies_do_crm():
-    filt = f'projetoId[eq]:"{PROJECT_ID}"'
-    res = api("GET", f"/companies?filter={filt}&limit=300")
-    return res.get("data", {}).get("companies", [])
+    # PAGINADO: a API devolve no máximo 200 por página e ignora limit>200.
+    # Com limit=300 os leads depois da 1ª página (ordem por id) ficavam fora
+    # do mapa de handles — resposta chegava e o funil processava 0 (achado
+    # 21/12/2026: Colégio Coração de Jesus, Escola Flamengo Itaguaí, csptere).
+    return listar_companies(PROJECT_ID, limite=200)
 
 
 def _montar_mapas_conhecidos(companies):
