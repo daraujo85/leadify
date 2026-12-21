@@ -803,3 +803,26 @@ def test_status_conta_instagram_status_antigo_nao_vale(tmp_path, monkeypatch):
     assert r2["esperada"] == "outraconta"
     assert r2["verificada"] is False
     assert r2["ok"] is True, "status da conta antiga não pode bloquear a nova conta"
+
+
+def test_reset_da_fila_zera_chaves_antigas_dos_canais(tmp_path, monkeypatch, fila):
+    """Rodada nova não pode herdar canais_com_erro/bloqueados da anterior."""
+    fake_aqui = tmp_path / "leadify"
+    (fake_aqui / "scripts").mkdir(parents=True)
+    (fake_aqui / "scripts" / "whatsapp_direct_sender.py").write_text("import sys\nsys.exit(0)\n")
+    monkeypatch.setattr(fila, "AQUI", fake_aqui)
+    monkeypatch.setattr(fila, "STATE_FILE", fake_aqui / ".fila-contato-estado.json")
+    monkeypatch.setattr(fila, "_THREAD_STOP_EVENT", _StopEventFalso())
+    monkeypatch.setattr(fila, "_sincronizar_historico_apos_canal", lambda canal: None)
+    monkeypatch.setattr(fila, "_ler_erro_execucao", lambda canal: "")
+    fila.STATE_FILE.write_text(json.dumps({
+        "rodando": False,
+        "canais_com_erro": {"whatsapp": "erro antigo"},
+        "canais_bloqueados": {"instagram": "teto antigo"},
+        "canais_concluidos": ["email"],
+    }))
+    fila._executar_fila_worker(["whatsapp"], {"whatsapp": 5})
+    st = json.loads(fila.STATE_FILE.read_text())
+    assert st["canais_com_erro"] == {}
+    assert st["canais_bloqueados"] == {}
+    assert st["canais_concluidos"] == ["whatsapp"]

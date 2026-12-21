@@ -431,6 +431,11 @@ def _executar_fila_worker(canais: List[str], limite_por_canal: Dict[str, int]) -
     st["iniciado_em"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     st["canais_planejados"] = canais
     st["canais_concluidos"] = []
+    # chaves da rodada anterior não podem encostar na rodada nova: antes só
+    # canais_concluidos era zerado e o painel mostrava erro/bloqueio velho
+    # mesmo com todos os canais concluídos (achado 21/12/2026).
+    st["canais_bloqueados"] = {}
+    st["canais_com_erro"] = {}
     st["erro"] = None
     salvar_estado(st)
 
