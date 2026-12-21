@@ -168,14 +168,12 @@ def ler_respostas_whatsapp(desde_ts: float, numeros_conhecidos: dict) -> list:
 def numeros_conhecidos_do_crm() -> dict:
     """numero_limpo -> company_id, para leads já contatados via WhatsApp."""
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from scripts.sync_schools_crm import api, PROJECT_ID
-    filt = f'projetoId[eq]:"{PROJECT_ID}"'
+    from scripts.sync_schools_crm import listar_companies, PROJECT_ID
     try:
-        res = api("GET", f"/companies?filter={filt}&limit=300")
+        companies = listar_companies(PROJECT_ID, limite=200)   # paginado (>200)
     except Exception as e:
         print(f"⚠️  Falha ao ler o CRM: {e}", file=sys.stderr)
         return {}
-    companies = res.get("data", {}).get("companies", [])
     mapa = {}
     for c in companies:
         wa = _normalizar_numero(c.get("whatsappContato") or "")

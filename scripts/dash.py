@@ -678,14 +678,13 @@ def status_funil():
     if _t.time() - _FUNIL_CACHE["em"] > 60:
         try:
             _sys.path.insert(0, str(AQUI / "scripts"))
-            from sync_schools_crm import api, PROJECT_ID
-            res = api("GET", f'/companies?filter=projetoId[eq]:"{PROJECT_ID}"&limit=300')
-            etapas = {}
-            for c in res.get("data", {}).get("companies", []):
+            from sync_schools_crm import listar_companies, PROJECT_ID
+            _etapas = {}
+            for c in listar_companies(PROJECT_ID, limite=200):   # paginado (>200)
                 s = (c.get("statusProspeccao") or "").strip().upper()
                 if s:
-                    etapas[s] = etapas.get(s, 0) + 1
-            _FUNIL_CACHE.update({"em": _t.time(), "etapas": etapas})
+                    _etapas[s] = _etapas.get(s, 0) + 1
+            _FUNIL_CACHE.update({"em": _t.time(), "etapas": _etapas})
         except Exception:
             pass
 
@@ -730,9 +729,8 @@ def _aprovacoes_pendentes():
     # Nome da escola vem do CRM (o estado local só tem o company_id).
     nomes = {}
     try:
-        from sync_schools_crm import api, PROJECT_ID
-        res = api("GET", f'/companies?filter=projetoId[eq]:"{PROJECT_ID}"&limit=300')
-        for c in res.get("data", {}).get("companies", []):
+        from sync_schools_crm import listar_companies, PROJECT_ID
+        for c in listar_companies(PROJECT_ID, limite=200):   # paginado (>200)
             nomes[c.get("id")] = c.get("name") or ""
     except Exception:
         pass
@@ -3121,11 +3119,9 @@ class Handler(BaseHTTPRequestHandler):
                 import respostas_funil as rf
                 por_id = {}
                 try:
-                    from sync_schools_crm import api, PROJECT_ID
-                    res = api("GET",
-                              f'/companies?filter=projetoId[eq]:"{PROJECT_ID}"&limit=300')
+                    from sync_schools_crm import listar_companies, PROJECT_ID
                     por_id = {c["id"]: c for c in
-                              res.get("data", {}).get("companies", [])}
+                              listar_companies(PROJECT_ID, limite=200)}   # paginado (>200)
                 except Exception:
                     pass
                 canais = rf._enviar_aprovado(cid, por_id, pend, texto_final)

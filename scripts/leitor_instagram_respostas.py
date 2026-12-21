@@ -42,7 +42,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.monitor_replies import (listar_threads_inbox, abrir_thread_e_extrair,
                                      normalizar)
-from scripts.sync_schools_crm import api, PROJECT_ID
+from scripts.sync_schools_crm import api, listar_companies, PROJECT_ID
 
 RAIZ = Path(__file__).resolve().parent.parent
 ESTADO_LOCAL = RAIZ / ".ig-inbox-estado.json"
@@ -69,13 +69,11 @@ def _salvar_estado_local(dados: dict) -> None:
 
 def leads_do_crm() -> dict:
     """handle_lower -> {"id": company_id, "nome": nome da escola}."""
-    filt = f'projetoId[eq]:"{PROJECT_ID}"'
     try:
-        res = api("GET", f"/companies?filter={filt}&limit=300")
+        companies = listar_companies(PROJECT_ID, limite=200)   # paginado (>200)
     except Exception as e:
         print(f"⚠️  Falha ao ler o CRM: {e}")
         return {}
-    companies = res.get("data", {}).get("companies", [])
     mapa = {}
     for c in companies:
         ig = (c.get("instagramContato") or "").strip().lstrip("@")
